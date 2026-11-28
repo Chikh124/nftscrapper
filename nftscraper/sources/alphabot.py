@@ -43,5 +43,6 @@ def parse(text):
             "url": f"https://www.alphabot.app/_/{h}" if h else URL,
             "twitter": d.get("twitterUrl") or None,
             "website": d.get("osUrl") or None,
+            "discord": d.get("discordUrl") or None,
         })
     return out

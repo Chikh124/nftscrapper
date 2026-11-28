@@ -33,7 +33,7 @@ class Adapters(unittest.TestCase):
                 self.assertTrue(items or s.NAME in EMPTY_OK, "parsed nothing")
                 self.assertGreaterEqual(s.INTERVAL, 10 * 60)  # politeness floor
                 for m in items:
-                    self.assertTrue(KEYS <= set(m) <= KEYS | {"followers"}, set(m) ^ KEYS)
+                    self.assertTrue(KEYS <= set(m) <= KEYS | {"followers", "discord"}, set(m) ^ KEYS)
                     self.assertTrue(m["name"] and m["url"])
                     if m["start"]:
                         self.assertRegex(m["start"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
@@ -45,7 +45,7 @@ def mint(name, start=None, chain="Ethereum", **kw):
             "supply": None, "url": "https://x.test", "twitter": None, "website": None, **kw}
 
 
-class Pipeline(unittest.TestCase):
+class Base(unittest.TestCase):
     def setUp(self):
         self.db = main.connect(":memory:")
         self.sent = []  # (chat_id, text, buttons)
@@ -71,6 +71,8 @@ class Pipeline(unittest.TestCase):
         with mock.patch.object(main, "SOURCES", list(srcs)), mock.patch.object(main, "digest"):
             main.tick(self.db, {s.NAME: 0 for s in srcs})
 
+
+class Pipeline(Base):
     def test_dedupe_and_idempotent(self):
         self.assertEqual(main.ingest(self.db, "A", [mint("Cool Cats!"), mint("Other")])[0], 2)
         self.assertEqual(main.ingest(self.db, "B", [mint("cool cats"), mint("Other")]), (0, [], []))
@@ -159,6 +161,64 @@ class Pipeline(unittest.TestCase):
         self.assertIn("Alpha Pass", out[3])
         self.assertIn("on", out[4])
         self.assertIn("Nothing found", out[5])  # quality on + no socials -> filtered out
+
+
+class Enrichment(Base):
+    def test_tw_handle(self):
+        for url, h in [("https://x.com/Quackedops", "quackedops"), ("https://twitter.com/foo_bar?s=21", "foo_bar"),
+                       ("https://x.com/intent/follow?screen_name=a", None), (None, None), ("https://site.io", None)]:
+            self.assertEqual(main.tw_handle(url), h, url)
+
+    def test_nftcalendar_detail_fixture(self):
+        from nftscraper.sources import nftcalendar
+        d = nftcalendar.parse_detail((FIX / "nftcalendar_detail.html").read_text())
+        self.assertEqual(d, {"twitter": "https://x.com/Quackedops", "discord": "https://discord.gg/RE5U9ynTN",
+                             "contract": "0x5c324f601dc72404b005de5f35081285d076e2dd", "verified": True})
+
+    def test_new_mint_is_enriched_before_announcing(self):
+        self.sub()
+        src = self.fake("Fake", [])
+        src.detail = mock.Mock(return_value={"start": "2026-12-24T18:30:00Z", "discord": "https://discord.gg/x",
+                                             "twitter": "https://x.com/should_not_override", "supply": 777})
+        self.run_tick(src)  # seed
+        src.parse.return_value = [mint("Fresh", "2026-12-24T00:00:00Z", twitter="https://x.com/FreshNFT")]
+        joined = (datetime.now(timezone.utc) - timedelta(days=5)).strftime("%a %b %d %H:%M:%S +0000 %Y")
+        api = {"user": {"followers": 12400, "joined": joined}}
+        with mock.patch.object(main, "http", side_effect=lambda url, *a, **k: json.dumps(api) if "fxtwitter" in url else ""):
+            self.run_tick(src)
+        self.assertEqual(len(self.sent), 1)
+        text = self.sent[0][1]
+        for want in ("12.4k", "account 5d old", "discord.gg/x", "supply 777"):
+            self.assertIn(want, text)
+        self.assertIn("24 Dec 2026 20:30 EET", text)  # exact time adopted from the detail page, shown in Kyiv time
+        self.assertIn("x.com/FreshNFT", text)  # parse() value kept, detail() only fills gaps
+        self.assertEqual(self.db.execute("SELECT tw, enriched FROM mints WHERE key='fresh'").fetchone(), ("freshnft", 1))
+
+    def test_dead_account_and_quality(self):
+        main.ingest(self.db, "A", [mint("Ghost", twitter="https://x.com/ghost"), mint("Legit", twitter="https://x.com/legit")], seed=True)
+        def fake_http(url, *a, **k):
+            if url.endswith("/ghost") or "fxtwitter.com/legit" in url:  # fx 404s spuriously; vx confirms legit
+                raise main.urllib.error.HTTPError(url, 404, "nf", {}, None)
+            if "vxtwitter" in url:
+                return json.dumps({"followers_count": 900, "created_at": "Thu Dec 28 02:57:47 +0000 2017"})
+            return json.dumps({"user": {"followers": 900, "joined": "Thu Dec 28 02:57:47 +0000 2017"}})
+        with mock.patch.object(main, "http", side_effect=fake_http):
+            main.enrich(self.db)
+        rows = {r[1]["name"]: r for r in main.load(self.db)}
+        self.assertIn("X account not found", main.fmt(rows["Ghost"][1], rows["Ghost"][2]))
+        self.assertIn("since 2017-12", main.fmt(rows["Legit"][1], rows["Legit"][2]))
+        q = (1, None, 1, 0)
+        self.assertEqual([main.wants(q, rows[n]) for n in ("Ghost", "Legit")], [False, True])
+
+    def test_followers_refresh_after_ttl(self):
+        main.ingest(self.db, "A", [mint("Live", "2099-01-01T10:00:00Z", twitter="https://x.com/live")], seed=True)
+        counts = iter([100, 250])
+        fake = lambda url, *a, **k: json.dumps({"user": {"followers": next(counts), "joined": "Thu Dec 28 02:57:47 +0000 2017"}})
+        with mock.patch.object(main, "http", side_effect=fake):
+            main.enrich(self.db)
+            self.db.execute("UPDATE twitter SET fetched=0")
+            main.refresh_twitter(self.db)
+        self.assertEqual(main.load(self.db)[0][1]["followers"], 250)
 
 
 if __name__ == "__main__":

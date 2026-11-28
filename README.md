@@ -28,7 +28,7 @@ Send `/start` to subscribe.
 | `/hot` | ranked by hype: number of calendars listing it + Twitter followers |
 | `/search name` | find a mint |
 | `/chains solana base` | only these chains (`/chains all` resets; aliases like sol/eth/bsc work) |
-| `/quality on` | only mints that have a Twitter or website |
+| `/quality on` | skip mints without socials, with < 500 followers, a < 30-day-old X account, or a dead X account |
 | `/quiet on` | no per-mint pings, only the digest, 🔥 alerts and reminders |
 | `/status` | per-source health |
 | 🔔 button | remind 1h and 15m before start (date-only mints: 09:00 on the day) |
@@ -41,6 +41,17 @@ What it sends:
 - **☀️ Daily digest**: top 10 for the next 48h, after 09:00 local.
 - **⚠️ Health alerts** (to `ADMIN_CHAT_ID`): a source failed 3 runs in a row, or it suddenly returns 0 items
   (its layout probably changed).
+
+**Details per mint.** Each new mint is enriched before it is announced:
+- **Detail page** of its source (one request per new mint, never per poll): exact time, supply, price,
+  Discord, marketplace link, contract, and the "verified" badge on nftcalendar.io.
+- **X/Twitter**: followers and account age via the public `api.fxtwitter.com`, falling back to
+  `api.vxtwitter.com`. No X API key is needed. An account counts as "not found" only when both services agree,
+  because fxtwitter returns spurious 404s.
+- **Shown in the card** as `🐦 12.4k · since 2024-03`. An account younger than 30 days shows ⚠️, and a dead
+  account shows "⚠️ X account not found".
+- **Kept fresh**: counts are cached for 24 h and refreshed daily while a mint is upcoming.
+- **Used in rankings**: they feed `/hot`, the digest score and `/quality`.
 
 The first run of each source only seeds the DB. Notifications go through an outbox (`mints.notified`),
 so a crash re-sends rather than loses them. A Telegram 429 waits `retry_after` and retries.
@@ -81,6 +92,8 @@ Create `nftscraper/sources/<name>.py` with:
 - `parse(text) -> list[dict]`, with keys `id name chain start price supply url twitter website` and optionally
   `followers`. `start` is ISO UTC `YYYY-MM-DDTHH:MM:SSZ`; use `T00:00:00Z` for date-only, or `None`.
 - optionally `fetch(http) -> str`, for sources that need several requests or custom headers.
+- optionally `detail(http, m) -> dict`, called once per new mint: extra/better fields such as start, price,
+  supply, twitter, website, discord, market, contract.
 
 Save a real response to `tests/fixtures/<name>.*`, register the module in `nftscraper/sources/__init__.py`,
 then run `python -m unittest`.

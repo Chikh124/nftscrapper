@@ -28,3 +28,19 @@ def parse(text):
             "website": None,
         })
     return out
+
+
+def detail(http, m):
+    """Collection API (sale start, edition size) + creator profile API (X handle, website)."""
+    api = URL.split("/collection/")[0]
+    c = json.loads(http(f'{api}/collection/{m["id"]}'))
+    sales = sorted((s for s in c.get("sales") or [] if s.get("startAt")), key=lambda s: s["startAt"])
+    size = (c.get("edition") or c.get("generative") or c.get("series") or {}).get("size") or (sales[0].get("maxTotal") if sales else None)
+    out = {"start": sales[0]["startAt"][:19] + "Z" if sales else None, "supply": size or None}  # 0 = open edition
+    addr = (c.get("account") or {}).get("primaryAddress")
+    if addr:
+        p = json.loads(http(f"{api}/user/{addr}/profile"))
+        tw = (p.get("profileLinks") or {}).get("twitter")
+        out["twitter"] = tw if not tw or tw.startswith("http") else f'https://x.com/{tw.lstrip("@")}'
+        out["website"] = p.get("website")
+    return {k: v for k, v in out.items() if v}

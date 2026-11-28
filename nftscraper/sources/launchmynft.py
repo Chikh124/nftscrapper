@@ -25,5 +25,6 @@ def parse(text):
             "url": f'https://launchmynft.io/mint/{c["customOverride"]}' if c.get("customOverride") else f'https://launchmynft.io/sol/{c["globalCount"]}',
             "twitter": f'https://twitter.com/{c["twitter"]}' if c.get("twitter") else None,
             "website": None,
+            "discord": (c["discord"] if "/" in c["discord"] else f'https://discord.gg/{c["discord"]}') if c.get("discord") else None,
         })
     return out

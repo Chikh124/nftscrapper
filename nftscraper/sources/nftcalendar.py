@@ -70,24 +70,47 @@ def browser_session():
     return sess
 
 
-def fetch(http):
+def get(http, url):
+    """GET with the stored Cloudflare session; refresh it via Chrome once on 403."""
     try:
         sess = json.load(open(COOKIE_FILE))
     except (OSError, ValueError):
         sess = browser_session()
-    get = lambda url: http(url, headers={"User-Agent": sess["ua"], "Cookie": sess["cookie"]})
     try:
-        pages = {"": get(URL)}
+        return http(url, headers={"User-Agent": sess["ua"], "Cookie": sess["cookie"]})
     except urllib.error.HTTPError as ex:
         if ex.code != 403:
             raise
         sess = browser_session()  # clearance expired
-        pages = {"": get(URL)}
+        return http(url, headers={"User-Agent": sess["ua"], "Cookie": sess["cookie"]})
+
+
+def fetch(http):
+    pages = {"": get(http, URL)}
     # /events/ caps at 20 items; per-chain pages (/b/<chain>/) list the rest and tell us the chain
     for slug, label in re.findall(r'href="/b/([^/"]+)/">.*?<span[^>]*>\s*([^<]+?)\s*</span>', pages[""], re.S):
         time.sleep(2)
-        pages[label] = get(f"{BASE}/b/{slug}/")
+        pages[label] = get(http, f"{BASE}/b/{slug}/")
     return json.dumps(pages)
+
+
+def detail(http, m):
+    return parse_detail(get(http, m["url"]))
+
+
+def parse_detail(page):
+    """Event page: website/twitter/discord/marketplace buttons, contract, submitter-verified badge."""
+    out = {}
+    for url, label in re.findall(r'<a href="\s*([^"]+?)\s*"[^>]*content-button[^>]*>(?:(?!</a>).)*?<span[^>]*>([^<]+)</span>',
+                                 page, re.S):
+        k = {"Website": "website", "Twitter": "twitter", "Discord": "discord", "Marketplace URL": "market"}.get(label.strip())
+        if k:
+            out[k] = html.unescape(url)
+    if c := re.search(r"\$clipboard\('(0x[0-9a-fA-F]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})'\)", page):
+        out["contract"] = c.group(1)
+    if "verified by its submitter" in page:
+        out["verified"] = True
+    return out
 
 
 CARD = re.compile(r'href="/event/([^/"]+)/">\s*<h2[^>]*>(.*?)</h2>\s*</a>.*?<div class="py-2[^"]*">(.*?)</div>', re.S)

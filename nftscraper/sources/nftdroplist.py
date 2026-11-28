@@ -34,5 +34,6 @@ def parse(text):
             "url": f'https://www.nftdroplist.com/collections/{d["slug"]}',
             "twitter": d.get("twitter_url") or None,
             "website": d.get("website_url") or None,
+            "discord": d.get("discord_url") or None,
         })
     return out

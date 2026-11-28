@@ -15,7 +15,7 @@ QUERIES = {  # same filters the site's own calendar uses
     "Project": {"status": {"$in": ["approved", "verified"]}, "is_published": True},
 }
 FIELDS = ("id,slug,name,chain,blockchain,mint_date,stats_floor_price,floor_price,private_mint_price,supply,"
-          "stats_supply,twitter_url,twitter,website_url,website")
+          "stats_supply,twitter_url,twitter,website_url,website,discord_url,discord,mint_date_override")
 
 
 def fetch(http):
@@ -49,11 +49,12 @@ def parse(text):
                 "id": d["id"],
                 "name": d["name"],
                 "chain": (d.get("chain") or d.get("blockchain") or "").capitalize() or None,
-                "start": iso(d.get("mint_date")),
+                "start": iso(d.get("mint_date_override") or d.get("mint_date")),
                 "price": str(price) if price not in (None, "") else None,
                 "supply": num(d.get("stats_supply") if ep else d.get("supply")),
                 "url": f"https://nxtdrop.app/{'ep' if ep else 'p'}/{slug}-{d['id']}",
                 "twitter": d.get("twitter_url" if ep else "twitter") or None,
                 "website": d.get("website_url" if ep else "website") or None,
+                "discord": d.get("discord_url" if ep else "discord") or None,
             })
     return out

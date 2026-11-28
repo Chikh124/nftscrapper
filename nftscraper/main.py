@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS runs(source TEXT, at REAL, items INT, new INT, error 
 CREATE TABLE IF NOT EXISTS subs(chat_id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS watch(chat_id INTEGER, key TEXT, sent INT DEFAULT 0, PRIMARY KEY(chat_id, key));
+CREATE TABLE IF NOT EXISTS twitter(handle TEXT PRIMARY KEY, followers INT, joined TEXT, fetched REAL);
 """
 MIGRATIONS = [  # v2 columns; ALTER fails harmlessly once applied
     "ALTER TABLE mints ADD COLUMN start_src TEXT",
@@ -40,7 +41,11 @@ MIGRATIONS = [  # v2 columns; ALTER fails harmlessly once applied
     "ALTER TABLE subs ADD COLUMN chains TEXT",  # comma list, NULL = all
     "ALTER TABLE subs ADD COLUMN quality INT DEFAULT 0",  # 1 = only mints with twitter/website
     "ALTER TABLE subs ADD COLUMN quiet INT DEFAULT 0",  # 1 = only digest, hot alerts, reminders
+    "ALTER TABLE mints ADD COLUMN enriched INT DEFAULT 0",  # 1 = detail page + twitter looked up
+    "ALTER TABLE mints ADD COLUMN tw TEXT",  # twitter handle, joins the twitter cache
 ]
+TW_TTL = 24 * 3600  # refresh follower counts daily
+NEW_ACCOUNT_DAYS = 30
 CHAIN_ALIASES = {"sol": "solana", "eth": "ethereum", "bsc": "bnb", "bnb chain": "bnb", "base-coinbase": "base",
                  "matic": "polygon", "btc": "bitcoin", "ordinals": "bitcoin", "robinhood chain": "robinhood"}
 
@@ -145,7 +150,8 @@ def ingest(db, src, items, seed=False):
 
 def score(m, n):
     """Hype: calendars listing it + log10 of twitter followers when a source gives them."""
-    return 2 * n + math.log10((m.get("followers") or 0) + 1)
+    young = (account_days(m) or 999) < NEW_ACCOUNT_DAYS
+    return 2 * n + math.log10(max(m.get("followers") or 0, 0) + 1) + (1 if m.get("verified") else 0) - (3 if young else 0)
 
 
 def when(start):
@@ -166,16 +172,27 @@ def fmt(m, srcs, tag="🆕 New mint"):
         lines.append(f"💰 {e(m['price'])}")
     if m.get("supply"):
         lines.append(f"📦 supply {e(m['supply'])}")
+    if m.get("contract"):
+        c = m["contract"]
+        lines.append(f"📜 <code>{e(c[:6])}…{e(c[-4:])}</code>")
     hype = []
     if len(srcs) > 1:
         hype.append(f"📡 on {len(srcs)} calendars")
-    if m.get("followers"):
-        f = m["followers"]
-        hype.append(f"🐦 {f / 1e6:.1f}M" if f >= 1e6 else f"🐦 {f / 1000:.1f}k" if f >= 1000 else f"🐦 {f}")
+    if m.get("verified"):
+        hype.append("✅ verified")
+    f = m.get("followers")
+    if f == -1:
+        hype.append("⚠️ X account not found")
+    elif f is not None:
+        tw = f"🐦 {f / 1e6:.1f}M" if f >= 1e6 else f"🐦 {f / 1000:.1f}k" if f >= 1000 else f"🐦 {f}"
+        days = account_days(m)
+        if days is not None:
+            tw += f" · ⚠️ account {days}d old" if days < NEW_ACCOUNT_DAYS else f" · since {m['tw_joined'][:7]}"
+        hype.append(tw)
     if hype:
         lines.append(" · ".join(hype))
     links = [f'<a href="{e(m["url"])}">{e(srcs[0])}</a>']
-    links += [f'<a href="{e(m[k])}">{k}</a>' for k in ("website", "twitter") if m.get(k)]
+    links += [f'<a href="{e(m[k])}">{k}</a>' for k in ("website", "twitter", "discord", "market") if m.get(k)]
     lines.append("🔗 " + " · ".join(links))
     return "\n".join(lines)
 
@@ -192,7 +209,11 @@ def wants(sub, row):
     _, m, _, chain = row
     if chains and chain not in chains.split(","):
         return False
-    return not (quality and not (m.get("twitter") or m.get("website")))
+    if not quality:
+        return True
+    f, days = m.get("followers"), account_days(m)
+    return bool(m.get("twitter") or m.get("website")) and f != -1 and (f is None or f >= 500) \
+        and (days is None or days >= NEW_ACCOUNT_DAYS)
 
 
 def future_or_tba():
@@ -200,6 +221,96 @@ def future_or_tba():
     today = datetime.now(TZ).strftime("%Y-%m-%d")
     return "(start IS NULL OR start >= ? OR (start LIKE '%T00:00:00Z' AND substr(start,1,10) >= ?))", \
         (utcnow().strftime("%Y-%m-%dT%H:%M"), today)
+
+
+# ---------- enrichment ----------
+
+def tw_handle(url):
+    m = re.search(r"(?:twitter|x)\.com/(?:#!/)?@?([A-Za-z0-9_]{1,15})(?:[/?#]|$)", url or "")
+    h = m and m.group(1).lower()
+    return None if not h or h in {"i", "intent", "home", "search", "hashtag", "share", "explore"} else h
+
+
+def twitter_lookup(h):
+    """Public profile via fxtwitter, falling back to vxtwitter (no X API key). -> (followers, joined) or (-1, None).
+    fxtwitter returns spurious 404s, so "account gone" needs both services to agree."""
+    # ponytail: unofficial services; if both die, swap this one function for another provider
+    q = urllib.parse.quote(h)
+    misses, last = 0, RuntimeError(f"no twitter data for {h}")
+    for url, fk, jk in ((f"https://api.fxtwitter.com/{q}", "followers", "joined"),
+                        (f"https://api.vxtwitter.com/{q}", "followers_count", "created_at")):
+        try:
+            u = json.loads(http(url, timeout=20))
+            if u.get("code") == 404:  # fxtwitter can say 404 in the body
+                misses += 1
+                continue
+            u = u.get("user", u)
+            joined = datetime.strptime(u[jk], "%a %b %d %H:%M:%S %z %Y").astimezone(timezone.utc)
+            return u[fk], joined.strftime("%Y-%m-%d")
+        except urllib.error.HTTPError as ex:
+            misses += ex.code == 404
+            last = ex
+        except (ValueError, KeyError, OSError) as ex:
+            last = ex
+    if misses == 2:
+        return -1, None  # suspended / deleted / never existed: a red flag worth showing
+    raise last
+
+
+def twitter(db, h):
+    """Cached lookup; writes the numbers into every mint with this handle."""
+    row = db.execute("SELECT followers, joined, fetched FROM twitter WHERE handle=?", (h,)).fetchone()
+    if not row or time.time() - row[2] > TW_TTL:
+        f, j = twitter_lookup(h)
+        db.execute("INSERT OR REPLACE INTO twitter VALUES(?,?,?,?)", (h, f, j, time.time()))
+        row = (f, j, time.time())
+        time.sleep(1)
+    db.execute("UPDATE mints SET data=json_set(data, '$.followers', ?, '$.tw_joined', ?) WHERE tw=?", (row[0], row[1], h))
+    return row[:2]
+
+
+def enrich(db, budget=6):
+    """Fill details for a few mints per tick: queued announcements first, then the soonest backlog."""
+    by_name = {s.NAME: s for s in SOURCES}
+    rows = db.execute("SELECT key, data, sources, start FROM mints WHERE enriched=0 "
+                      "ORDER BY notified, start IS NULL, start LIMIT ?", (budget,)).fetchall()
+    for k, data, sources, start in rows:
+        m = json.loads(data)
+        src = by_name.get(sources.split(",")[0])
+        try:
+            if src and hasattr(src, "detail"):
+                d = src.detail(http, m)
+                time.sleep(1.5)  # polite to the detail host
+                ds = d.pop("start", None)
+                if ds and (not start or (dayonly(start) and not dayonly(ds) and ds[:10] == start[:10])):
+                    start = m["start"] = ds  # exact time for a date-only mint; not a move
+                m.update({x: v for x, v in d.items() if v not in (None, "") and not m.get(x)})
+            h = tw_handle(m.get("twitter"))
+            db.execute("UPDATE mints SET data=?, start=?, tw=?, enriched=1 WHERE key=?", (json.dumps(m), start, h, k))
+            if h:
+                twitter(db, h)
+        except Exception as ex:
+            log.warning("enrich %s failed: %s", k, ex)
+            db.execute("UPDATE mints SET enriched=1 WHERE key=?", (k,))  # don't block the outbox on a flaky page
+        db.commit()
+
+
+def refresh_twitter(db, n=3):
+    """Keep follower counts current for mints that are still upcoming."""
+    w, a = future_or_tba()
+    for (h,) in db.execute(f"SELECT DISTINCT m.tw FROM mints m LEFT JOIN twitter t ON t.handle=m.tw WHERE m.tw IS NOT NULL "
+                           f"AND {w} AND (t.fetched IS NULL OR t.fetched < ?) ORDER BY t.fetched LIMIT ?",
+                           (*a, time.time() - TW_TTL, n)).fetchall():  # stale, or never fetched (earlier error)
+        try:
+            twitter(db, h)
+        except Exception as ex:
+            log.warning("twitter %s failed: %s", h, ex)
+    db.commit()
+
+
+def account_days(m):
+    j = m.get("tw_joined")
+    return (utcnow() - datetime.fromisoformat(j).replace(tzinfo=timezone.utc)).days if j else None
 
 
 # ---------- Telegram ----------
@@ -276,7 +387,7 @@ def admin(db, text):
 
 def flush(db):
     """Outbox: announce queued new mints, then mark them. A crash before the UPDATE re-sends, never loses."""
-    keys = [k for (k,) in db.execute("SELECT key FROM mints WHERE notified=0")]
+    keys = [k for (k,) in db.execute("SELECT key FROM mints WHERE notified=0 AND enriched=1")]
     notify(db, keys, "🆕 New mint", loud_only=True)
     db.executemany("UPDATE mints SET notified=1 WHERE key=?", [(k,) for k in keys])
     db.commit()
@@ -331,7 +442,7 @@ def digest(db):
 HELP = ("I post new upcoming NFT mints from the main NFT calendars as soon as they show up.\n\n"
         "/upcoming: next mints\n/today, /week: dated mints\n/hot: most hyped (calendars + followers)\n"
         "/search name\n/chains solana base: only these chains (/chains all resets)\n"
-        "/quality on|off: only mints with twitter/website\n/quiet on|off: only digest, 🔥 alerts and reminders\n"
+        "/quality on|off: skip mints without socials, under 500 followers or with a <30d X account\n/quiet on|off: only digest, 🔥 alerts and reminders\n"
         "/status: source health\n/stop: unsubscribe\n\nTap 🔔 under a mint to get reminded before it starts.")
 
 
@@ -495,7 +606,9 @@ def tick(db, due):
             pass  # logged + recorded in runs; health() decides whether to alert
         health(db, s)
         due[s.NAME] = next_due(db, s)
+    enrich(db)
     flush(db)
+    refresh_twitter(db)
     remind(db)
     digest(db)
 

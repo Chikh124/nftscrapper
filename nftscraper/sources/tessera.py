@@ -3,7 +3,10 @@ list; anonymous view has name + chain + day only (exact times/links need sign-in
 "tessera:<x handle>:<UTC time>", "os:<opensea slug>", "cal:<alphabot id>"."""
 import json
 import re
-from datetime import date
+import urllib.parse
+from datetime import date, datetime, timezone
+
+from . import alphabot, opensea
 
 NAME = "Tessera"
 URL = "https://tesserapp.org/calendar"
@@ -54,3 +57,46 @@ def parse(text):
             "website": None,
         })
     return out
+
+
+def price(p, chain):
+    try:
+        v = float(p)
+    except (TypeError, ValueError):  # already "Free" / "0.0003 ETH" (or missing)
+        return p or None
+    return "Free" if v == 0 else f"{v:.8f}".rstrip("0").rstrip(".") + (" SOL" if chain == "Solana" else " ETH")
+
+
+def detail(http, m):
+    """os:<slug> -> OpenSea collection page; cal:<id> -> Alphabot's public search by name; tessera:<x>:<time> ->
+    /daily-mints (public, but lists only today's mints with price/supply/links)."""
+    src, _, rest = m["id"].partition(":")
+    if src == "os":
+        return opensea.detail(http, {"id": rest})
+    if src == "cal":
+        url = alphabot.API.replace("search=&", f'search={urllib.parse.quote(m["name"])}&').format(0)
+        rows = [d for d in json.loads(http(url)) if d.get("_id") == rest]
+        if not rows:
+            return {}
+        r = alphabot.parse(json.dumps(rows))[0]
+        if not rows[0].get("hasTime"):
+            r["start"] = None  # date-only on Alphabot too; keep ours
+        return {k: r[k] for k in ("chain", "start", "price", "supply", "twitter", "website", "discord") if r.get(k)}
+    if (m.get("start") or "")[:10] != datetime.now(timezone.utc).strftime("%Y-%m-%d"):
+        return {}
+    text = http(URL.replace("/calendar", "/daily-mints"))
+    rsc = "".join(json.loads(f'"{c}"') for c in re.findall(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)', text, re.S))
+    i = rsc.find('{"id":%s,"title"' % json.dumps(m["id"]))
+    if i < 0:
+        return {}
+    d = json.JSONDecoder().raw_decode(rsc, i)[0]
+    ev = d.get("ev") or {}
+    out = {
+        "start": (ev.get("startsAt") or "")[:19] + "Z" if ev.get("startsAt") else None,
+        "price": price(d.get("price"), d.get("chain")),
+        "supply": d.get("supply") if isinstance(d.get("supply"), int) else None,
+        "twitter": ev.get("twitterUrl"),
+        "website": ev.get("websiteUrl"),
+        "discord": ev.get("discordUrl"),
+    }
+    return {k: v for k, v in out.items() if v}
