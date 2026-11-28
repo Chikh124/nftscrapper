@@ -1,0 +1,528 @@
+"""Poll NFT calendars at polite intervals, store mints in SQLite, push new ones to Telegram subscribers.
+
+python -m nftscraper        # run forever (scheduler + bot)
+python -m nftscraper once   # fetch every source once, print counts, no Telegram
+"""
+import html
+import json
+import logging
+import math
+import os
+import random
+import re
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import urllib.robotparser
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from .sources import SOURCES
+
+log = logging.getLogger("nftscraper")
+UA = "nftscraper/0.1 (+https://github.com/Chikh124/nftscrapper)"
+TZ = ZoneInfo(os.environ.get("BOT_TZ", "Europe/Kyiv"))  # display + digest/reminder clock
+HOT = 3  # "seen on N calendars" alert threshold
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS mints(key TEXT PRIMARY KEY, name TEXT, chain TEXT, start TEXT,
+                                 data TEXT, sources TEXT, first_seen TEXT);
+CREATE TABLE IF NOT EXISTS runs(source TEXT, at REAL, items INT, new INT, error TEXT);
+CREATE TABLE IF NOT EXISTS subs(chat_id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS watch(chat_id INTEGER, key TEXT, sent INT DEFAULT 0, PRIMARY KEY(chat_id, key));
+"""
+MIGRATIONS = [  # v2 columns; ALTER fails harmlessly once applied
+    "ALTER TABLE mints ADD COLUMN start_src TEXT",
+    "ALTER TABLE mints ADD COLUMN notified INT DEFAULT 1",  # 0 = queued for the "new mint" broadcast
+    "ALTER TABLE subs ADD COLUMN chains TEXT",  # comma list, NULL = all
+    "ALTER TABLE subs ADD COLUMN quality INT DEFAULT 0",  # 1 = only mints with twitter/website
+    "ALTER TABLE subs ADD COLUMN quiet INT DEFAULT 0",  # 1 = only digest, hot alerts, reminders
+]
+CHAIN_ALIASES = {"sol": "solana", "eth": "ethereum", "bsc": "bnb", "bnb chain": "bnb", "base-coinbase": "base",
+                 "matic": "polygon", "btc": "bitcoin", "ordinals": "bitcoin", "robinhood chain": "robinhood"}
+
+
+def http(url, data=None, timeout=30, headers=None):
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": UA, "Accept": "*/*", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+_robots = {}
+
+
+def allowed(url):
+    p = urllib.parse.urlsplit(url)
+    base = f"{p.scheme}://{p.netloc}"
+    if base not in _robots:
+        rp = urllib.robotparser.RobotFileParser()
+        try:
+            rp.parse(http(base + "/robots.txt", timeout=15).splitlines())
+        except Exception:  # no robots.txt / unreachable -> nothing disallowed
+            rp.parse([])
+        _robots[base] = rp
+    return _robots[base].can_fetch(UA, url)
+
+
+def connect(path=None):
+    path = path or os.environ.get("DB_PATH", "data/mints.db")
+    if path != ":memory:":
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    db = sqlite3.connect(path)
+    db.executescript(SCHEMA)
+    for sql in MIGRATIONS:
+        try:
+            db.execute(sql)
+        except sqlite3.OperationalError:
+            pass
+    return db
+
+
+# ---------- data ----------
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def chain_of(s):
+    s = (s or "").strip().lower()
+    return CHAIN_ALIASES.get(s, s) or None
+
+
+def dayonly(start):
+    # ponytail: a real 00:00 UTC mint is treated as "date only"; add an explicit flag if that bites
+    return bool(start) and start.endswith("T00:00:00Z")
+
+
+def ts(start):
+    return datetime.fromisoformat(start.replace("Z", "+00:00"))
+
+
+def key(m, src):
+    # ponytail: dedupe across sources by normalized name; chain labels differ too much between sites to key on
+    return re.sub(r"[^a-z0-9]", "", m["name"].lower()) or f'{src}:{m["id"]}'
+
+
+def ingest(db, src, items, seed=False):
+    """Upsert parsed mints. New rows are queued for broadcast (notified=0) unless seeding.
+    Returns (new_count, moved_keys, hot_keys)."""
+    new, moved, hot = 0, [], []
+    now = utcnow().isoformat(timespec="seconds")
+    for m in items:
+        k = key(m, src)
+        row = db.execute("SELECT start, sources, data, start_src FROM mints WHERE key=?", (k,)).fetchone()
+        if row is None:
+            db.execute("INSERT INTO mints(key, name, chain, start, data, sources, first_seen, start_src, notified) "
+                       "VALUES(?,?,?,?,?,?,?,?,?)", (k, m["name"], chain_of(m.get("chain")), m.get("start"),
+                                                     json.dumps(m), src, now, src if m.get("start") else None, int(seed)))
+            new += 1
+            continue
+        start, sources, data, start_src = row
+        srcs = sources.split(",")
+        if src not in srcs:
+            srcs.append(src)
+            if len(srcs) == HOT:
+                hot.append(k)
+        s = m.get("start")
+        if s and s != start:
+            same_day = bool(start) and start[:10] == s[:10]
+            if not start or (same_day and dayonly(start) and not dayonly(s)):
+                start, start_src = s, src  # first date, or a more precise time for the same day: not a move
+            elif src == start_src and not (same_day and dayonly(s)):
+                start = s  # only the source that set the date can move it, so calendars can't flip-flop
+                moved.append(k)
+        old = json.loads(data)
+        merged = {**{x: v for x, v in m.items() if v not in (None, "")}, **{x: v for x, v in old.items() if v not in (None, "")}}
+        merged["start"] = start  # fill gaps from later sources, keep the first source's values
+        db.execute("UPDATE mints SET start=?, start_src=?, sources=?, data=?, chain=COALESCE(chain, ?) WHERE key=?",
+                   (start, start_src, ",".join(srcs), json.dumps(merged), chain_of(m.get("chain")), k))
+    db.commit()
+    return new, moved, hot
+
+
+def score(m, n):
+    """Hype: calendars listing it + log10 of twitter followers when a source gives them."""
+    return 2 * n + math.log10((m.get("followers") or 0) + 1)
+
+
+def when(start):
+    if not start:
+        return "date TBA"
+    if dayonly(start):
+        return ts(start).strftime("%d %b %Y")
+    return ts(start).astimezone(TZ).strftime("%d %b %Y %H:%M %Z")
+
+
+def fmt(m, srcs, tag="🆕 New mint"):
+    e = lambda s: html.escape(str(s))
+    lines = [f"{tag}: <b>{e(m['name'])}</b>"]
+    if m.get("chain"):
+        lines.append(f"⛓ {e(m['chain'])}")
+    lines.append(f"🗓 {e(when(m.get('start')))}")
+    if m.get("price"):
+        lines.append(f"💰 {e(m['price'])}")
+    if m.get("supply"):
+        lines.append(f"📦 supply {e(m['supply'])}")
+    hype = []
+    if len(srcs) > 1:
+        hype.append(f"📡 on {len(srcs)} calendars")
+    if m.get("followers"):
+        f = m["followers"]
+        hype.append(f"🐦 {f / 1e6:.1f}M" if f >= 1e6 else f"🐦 {f / 1000:.1f}k" if f >= 1000 else f"🐦 {f}")
+    if hype:
+        lines.append(" · ".join(hype))
+    links = [f'<a href="{e(m["url"])}">{e(srcs[0])}</a>']
+    links += [f'<a href="{e(m[k])}">{k}</a>' for k in ("website", "twitter") if m.get(k)]
+    lines.append("🔗 " + " · ".join(links))
+    return "\n".join(lines)
+
+
+def load(db, where="1", args=(), order="start IS NULL, start, first_seen DESC", limit=500):
+    """[(rowid, data, sources_list, chain)]"""
+    rows = db.execute(f"SELECT rowid, data, sources, chain FROM mints WHERE {where} ORDER BY {order} LIMIT ?",
+                      (*args, limit)).fetchall()
+    return [(r, json.loads(d), s.split(","), c) for r, d, s, c in rows]
+
+
+def wants(sub, row):
+    _, chains, quality, _ = sub
+    _, m, _, chain = row
+    if chains and chain not in chains.split(","):
+        return False
+    return not (quality and not (m.get("twitter") or m.get("website")))
+
+
+def future_or_tba():
+    """SQL filter: dated mints from today (local day for day-only dates) on, plus undated ones."""
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    return "(start IS NULL OR start >= ? OR (start LIKE '%T00:00:00Z' AND substr(start,1,10) >= ?))", \
+        (utcnow().strftime("%Y-%m-%dT%H:%M"), today)
+
+
+# ---------- Telegram ----------
+
+def tg(method, **params):
+    url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/{method}"
+    return json.loads(http(url, urllib.parse.urlencode(params).encode(), timeout=60))["result"]
+
+
+def send(db, chat_id, text, buttons=None):
+    params = dict(chat_id=chat_id, text=text, parse_mode="HTML", disable_web_page_preview="true")
+    if buttons:
+        params["reply_markup"] = json.dumps({"inline_keyboard": buttons})
+    for attempt in (0, 1):
+        try:
+            tg("sendMessage", **params)
+        except urllib.error.HTTPError as ex:
+            if ex.code == 429 and attempt == 0:  # flood limit: wait as told, retry once
+                time.sleep(json.loads(ex.read() or b"{}").get("parameters", {}).get("retry_after", 5))
+                continue
+            if ex.code == 403:  # user blocked the bot
+                db.execute("DELETE FROM subs WHERE chat_id=?", (chat_id,))
+                db.commit()
+            else:
+                log.warning("send to %s failed: %s", chat_id, ex)
+        except Exception as ex:
+            log.warning("send to %s failed: %s", chat_id, ex)
+        break
+    time.sleep(0.05)  # stay under Telegram's ~30 msg/s
+
+
+def subs(db):
+    return db.execute("SELECT chat_id, chains, quality, quiet FROM subs").fetchall()
+
+
+def send_cards(db, chat_id, rows, tag, header=None):
+    """Batch cards into as few messages as fit in 4096 chars, with a 🔔 button per dated mint."""
+    chunks, cur, btns = [], [header] if header else [], []
+    for r in rows:
+        card = fmt(r[1], r[2], tag)
+        if sum(len(c) + 2 for c in cur) + len(card) > 3800 or len(btns) >= 10:
+            chunks.append((cur, btns))
+            cur, btns = [], []
+        cur.append(card)
+        if r[1].get("start"):
+            btns.append([{"text": f"🔔 Remind: {r[1]['name'][:30]}", "callback_data": f"r:{r[0]}"}])
+    if cur:
+        chunks.append((cur, btns))
+    for i, (cards, b) in enumerate(chunks):
+        if i:
+            time.sleep(1)  # ~1 msg/s per chat
+        send(db, chat_id, "\n\n".join(cards), b)
+
+
+def notify(db, keys, tag, loud_only=False):
+    """Send these mints to every subscriber whose filters match. loud_only: skip /quiet subscribers."""
+    if not keys:
+        return
+    rows = load(db, f"key IN ({','.join('?' * len(keys))})", keys)
+    for sub in subs(db):
+        if loud_only and sub[3]:
+            continue
+        mine = [r for r in rows if wants(sub, r)]
+        if mine:
+            send_cards(db, sub[0], mine, tag)
+
+
+def admin(db, text):
+    """Health alerts go to ADMIN_CHAT_ID, or to everyone if it isn't set."""
+    ids = [int(os.environ["ADMIN_CHAT_ID"])] if os.environ.get("ADMIN_CHAT_ID") else [s[0] for s in subs(db)]
+    for cid in ids:
+        send(db, cid, text)
+
+
+def flush(db):
+    """Outbox: announce queued new mints, then mark them. A crash before the UPDATE re-sends, never loses."""
+    keys = [k for (k,) in db.execute("SELECT key FROM mints WHERE notified=0")]
+    notify(db, keys, "🆕 New mint", loud_only=True)
+    db.executemany("UPDATE mints SET notified=1 WHERE key=?", [(k,) for k in keys])
+    db.commit()
+
+
+def remind(db):
+    """🔔 watches: 1h and 15m before a timed mint; 09:00 local on the day of a date-only mint."""
+    now, local = utcnow(), datetime.now(TZ)
+    for cid, k, sent, start, data, srcs in db.execute(
+            "SELECT w.chat_id, w.key, w.sent, m.start, m.data, m.sources FROM watch w JOIN mints m ON m.key=w.key "
+            "WHERE m.start IS NOT NULL").fetchall():
+        st = ts(start)
+        if dayonly(start):
+            level = 2 if local.date() == st.date() and local.hour >= 9 else 0
+            over = local.date() > st.date()
+            label = "today"
+        else:
+            mins = (st - now).total_seconds() / 60
+            level = 2 if mins <= 15 else 1 if mins <= 60 else 0
+            over = mins < -30
+            label = f"in {max(int(mins), 0)} min"
+        if over:
+            db.execute("DELETE FROM watch WHERE chat_id=? AND key=?", (cid, k))
+        elif level > sent:
+            send(db, cid, fmt(json.loads(data), srcs.split(","), tag=f"⏰ Mint {label}"))
+            db.execute("UPDATE watch SET sent=? WHERE chat_id=? AND key=?", (level, cid, k))
+    db.commit()
+
+
+def top(db, sub, hours=48, n=10):
+    w, a = future_or_tba()
+    horizon = (utcnow() + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M")
+    rows = [r for r in load(db, f"{w} AND (start IS NULL OR start <= ?)", (*a, horizon)) if wants(sub, r)]
+    return sorted(rows, key=lambda r: -score(r[1], len(r[2])))[:n]
+
+
+def digest(db):
+    """Once a day after 09:00 local: top mints for the next 48h by hype score."""
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    if datetime.now(TZ).hour < 9 or db.execute("SELECT v FROM kv WHERE k='digest'").fetchone() == (today,):
+        return
+    db.execute("INSERT OR REPLACE INTO kv VALUES('digest', ?)", (today,))
+    db.commit()
+    for sub in subs(db):
+        rows = top(db, sub)
+        if rows:
+            send_cards(db, sub[0], rows, "⭐", header=f"☀️ <b>Daily digest {today}</b>: top mints, next 48h")
+
+
+# ---------- bot commands ----------
+
+HELP = ("I post new upcoming NFT mints from the main NFT calendars as soon as they show up.\n\n"
+        "/upcoming: next mints\n/today, /week: dated mints\n/hot: most hyped (calendars + followers)\n"
+        "/search name\n/chains solana base: only these chains (/chains all resets)\n"
+        "/quality on|off: only mints with twitter/website\n/quiet on|off: only digest, 🔥 alerts and reminders\n"
+        "/status: source health\n/stop: unsubscribe\n\nTap 🔔 under a mint to get reminded before it starts.")
+
+
+def sub_of(db, cid):
+    return db.execute("SELECT chat_id, chains, quality, quiet FROM subs WHERE chat_id=?", (cid,)).fetchone() \
+        or (cid, None, 0, 0)
+
+
+def listing(db, cid, rows, empty="Nothing found."):
+    rows = [r for r in rows if wants(sub_of(db, cid), r)][:10]
+    if rows:
+        send_cards(db, cid, rows, "⏳")
+    else:
+        send(db, cid, empty)
+
+
+def status_text(db):
+    out = []
+    for s in SOURCES:
+        r = db.execute("SELECT at, items, new, error FROM runs WHERE source=? ORDER BY at DESC LIMIT 1",
+                       (s.NAME,)).fetchone()
+        if not r:
+            out.append(f"• {s.NAME}: not run yet")
+            continue
+        ago = int((time.time() - r[0]) / 60)
+        out.append(f"• {s.NAME}: {'❌ ' + r[3][:80] if r[3] else f'✅ {r[1]} items, {r[2]} new'} ({ago} min ago)")
+    total = db.execute("SELECT COUNT(*) FROM mints").fetchone()[0]
+    return f"<b>Sources</b>\n{html.escape(chr(10).join(out))}\n\nTracked mints: {total}"
+
+
+def handle(db, msg):
+    cid = msg["chat"]["id"]
+    cmd, _, arg = (msg.get("text") or "").strip().partition(" ")
+    cmd, arg = cmd.split("@")[0].lower(), arg.strip()
+    w, a = future_or_tba()
+    if cmd == "/start":
+        db.execute("INSERT OR IGNORE INTO subs(chat_id) VALUES(?)", (cid,))
+        db.commit()
+        send(db, cid, "✅ Subscribed.\n\n" + HELP)
+    elif cmd == "/stop":
+        db.execute("DELETE FROM subs WHERE chat_id=?", (cid,))
+        db.commit()
+        send(db, cid, "Unsubscribed. /start to come back.")
+    elif cmd == "/upcoming":
+        listing(db, cid, load(db, w, a), "Nothing tracked yet, give me a few minutes.")
+    elif cmd in ("/today", "/week"):
+        end = datetime.now(TZ).replace(hour=0, minute=0, second=0) + timedelta(days=1 if cmd == "/today" else 7)
+        listing(db, cid, load(db, f"start IS NOT NULL AND {w} AND start < ?",
+                              (*a, end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M"))),
+                "No dated mints in that window.")
+    elif cmd == "/hot":
+        rows = sorted(load(db, w, a), key=lambda r: -score(r[1], len(r[2])))
+        listing(db, cid, rows)
+    elif cmd == "/search":
+        listing(db, cid, load(db, "name LIKE ?", (f"%{arg}%",), order="first_seen DESC") if arg else [],
+                "Usage: /search name" if not arg else "Nothing found.")
+    elif cmd == "/chains":
+        if arg:
+            chains = None if arg.lower() == "all" else ",".join(chain_of(c) for c in re.split(r"[\s,]+", arg) if c)
+            db.execute("INSERT OR IGNORE INTO subs(chat_id) VALUES(?)", (cid,))
+            db.execute("UPDATE subs SET chains=? WHERE chat_id=?", (chains, cid))
+            db.commit()
+        have = [c for (c,) in db.execute("SELECT DISTINCT chain FROM mints WHERE chain IS NOT NULL ORDER BY 1")]
+        send(db, cid, f"Chains: <b>{html.escape(sub_of(db, cid)[1] or 'all')}</b>\n"
+                      f"Known: {html.escape(', '.join(have))}\nSet: /chains solana base · reset: /chains all")
+    elif cmd in ("/quality", "/quiet"):
+        if arg in ("on", "off"):
+            db.execute("INSERT OR IGNORE INTO subs(chat_id) VALUES(?)", (cid,))
+            db.execute(f"UPDATE subs SET {cmd[1:]}=? WHERE chat_id=?", (int(arg == "on"), cid))
+            db.commit()
+        on = sub_of(db, cid)[2 if cmd == "/quality" else 3]
+        send(db, cid, f"{cmd[1:]}: <b>{'on' if on else 'off'}</b> ({cmd} on|off)")
+    elif cmd == "/status":
+        send(db, cid, status_text(db))
+    elif cmd.startswith("/"):
+        send(db, cid, HELP)
+
+
+def callback(db, cq):
+    cid, data = cq["message"]["chat"]["id"], cq.get("data", "")
+    text = "?"
+    if data.startswith("r:"):
+        row = db.execute("SELECT key, name, start FROM mints WHERE rowid=?", (int(data[2:]),)).fetchone()
+        if row:
+            db.execute("INSERT OR IGNORE INTO watch(chat_id, key) VALUES(?, ?)", (cid, row[0]))
+            db.commit()
+            text = f"🔔 {row[1]}: " + ("morning reminder on the day" if dayonly(row[2]) else "reminder 1h and 15m before")
+    try:
+        tg("answerCallbackQuery", callback_query_id=cq["id"], text=text)
+    except Exception as ex:
+        log.warning("answerCallbackQuery failed: %s", ex)
+
+
+def poll_bot(db, timeout=30):
+    """Long-poll Telegram; doubles as the scheduler's sleep."""
+    offset = int((db.execute("SELECT v FROM kv WHERE k='offset'").fetchone() or [0])[0])
+    try:
+        updates = tg("getUpdates", offset=offset, timeout=timeout, allowed_updates='["message","callback_query"]')
+    except Exception as ex:
+        log.warning("getUpdates failed: %s", ex)
+        time.sleep(10)
+        return
+    for u in updates:
+        db.execute("INSERT OR REPLACE INTO kv VALUES('offset', ?)", (str(u["update_id"] + 1),))
+        db.commit()
+        try:
+            if "message" in u:
+                handle(db, u["message"])
+            elif "callback_query" in u:
+                callback(db, u["callback_query"])
+        except Exception:
+            log.exception("handler failed")
+
+
+# ---------- scheduler ----------
+
+def run_source(db, s):
+    """Fetch + parse + store one source. Returns (new_count, moved, hot) or raises."""
+    seed = db.execute("SELECT 1 FROM runs WHERE source=? AND error IS NULL", (s.NAME,)).fetchone() is None
+    try:
+        if not allowed(s.URL):
+            raise RuntimeError("disallowed by robots.txt")
+        raw = s.fetch(http) if hasattr(s, "fetch") else http(s.URL)  # fetch(): sources needing >1 request
+        items = [m for m in s.parse(raw) if m.get("name") and m.get("url")]
+        # first run only seeds the DB, otherwise we'd dump the whole backlog
+        new, moved, hot = ingest(db, s.NAME, items, seed=seed)
+        db.execute("INSERT INTO runs VALUES(?,?,?,?,NULL)", (s.NAME, time.time(), len(items), new))
+        db.commit()
+        log.info("%s: %d items, %d new, %d moved, %d hot", s.NAME, len(items), new, len(moved), len(hot))
+        return new, moved, hot
+    except Exception as ex:
+        db.execute("INSERT INTO runs VALUES(?,?,0,0,?)", (s.NAME, time.time(), f"{type(ex).__name__}: {ex}"))
+        db.commit()
+        log.warning("%s failed: %s", s.NAME, ex)
+        raise
+
+
+def next_due(db, s):
+    r = db.execute("SELECT MAX(at) FROM runs WHERE source=?", (s.NAME,)).fetchone()[0]
+    return (r or 0) + s.INTERVAL * random.uniform(0.8, 1.2)  # +-20% jitter
+
+
+def health(db, s):
+    """Alert once when a source fails 3 runs in a row, or goes from items to 0 items twice (parser broke)."""
+    last = db.execute("SELECT items, error FROM runs WHERE source=? ORDER BY at DESC LIMIT 4", (s.NAME,)).fetchall()
+    if len(last) >= 3 and all(e for _, e in last[:3]) and (len(last) == 3 or not last[3][1]):
+        admin(db, f"⚠️ {html.escape(s.NAME)} failed 3 runs in a row: {html.escape(last[0][1][:200])}")
+    elif len(last) >= 3 and all(i == 0 and not e for i, e in last[:2]) and last[2][0]:
+        admin(db, f"⚠️ {html.escape(s.NAME)} returned 0 items twice after {last[2][0]}: layout change?")
+
+
+def tick(db, due):
+    for s in SOURCES:
+        if time.time() < due[s.NAME]:
+            continue
+        try:
+            _, moved, hot = run_source(db, s)
+            notify(db, moved, "🔁 Date changed", loud_only=True)
+            notify(db, hot, f"🔥 Now on {HOT} calendars")
+        except Exception:
+            pass  # logged + recorded in runs; health() decides whether to alert
+        health(db, s)
+        due[s.NAME] = next_due(db, s)
+    flush(db)
+    remind(db)
+    digest(db)
+
+
+def load_env(path=".env"):
+    if os.path.exists(path):
+        for line in open(path):
+            k, _, v = line.strip().partition("=")
+            if k and not k.startswith("#"):
+                os.environ.setdefault(k, v)
+
+
+def main():
+    global TZ
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    load_env()
+    TZ = ZoneInfo(os.environ.get("BOT_TZ", "Europe/Kyiv"))
+    db = connect()
+    if sys.argv[1:] == ["once"]:
+        for s in SOURCES:
+            try:
+                print(f"{s.NAME}: {run_source(db, s)[0]} new")
+            except Exception as ex:
+                print(f"{s.NAME}: ERROR {ex}")
+        return
+    due = {s.NAME: next_due(db, s) for s in SOURCES}
+    log.info("started; %d sources", len(SOURCES))
+    while True:
+        tick(db, due)
+        poll_bot(db)

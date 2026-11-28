@@ -46,3 +46,34 @@ which also expose proper APIs. Calendars are a secondary layer.
 
 - **X/Twitter & Discord announcements** — where mints are actually announced first. Requires paid API / bots; out of MVP scope unless the client wants it.
 - **On-chain detection** (new ERC-721/1155 contracts with a public mint function, e.g. via an RPC/Alchemy webhook) — catches mints at deploy time, not "upcoming"; a possible phase 2.
+
+## v2 status (2026-11-28, verified live)
+
+Endpoints were found by recording each page as a HAR with Playwright (`scripts/capture_har.py`) and
+inspecting it with REA (`rea inspect-web-network-capture x.har har`), plus browser network capture
+for the newer sources.
+
+| Source | Endpoint | Live items | Notes |
+|---|---|---|---|
+| nftcalendar.io | `/events/` + `/b/<chain>/` HTML | ~91 | Cloudflare JS challenge: headless Chrome with a normal UA passes it once, then plain HTTP reuses the `cf_clearance` cookie and re-runs Chrome on a 403. Day-only dates. |
+| NXT Drop | `base44.app/api/apps/<id>/entities/{ExternalProject,Project}` | ~13 | Found in the page's HAR. Server-side `mint_date >= now` filter keeps calls at ~5 KB. |
+| Alphabot | `/api/projectData/search?sort=mintDate` | ~20 | Projects added in the last 2 weeks; lots of Robinhood chain. |
+| Tessera | `/calendar` HTML (robots.txt disallows `/api/`) | ~19 | Name/chain/day only without login; overlaps Alphabot. |
+| NFT Drop List | `/collections?status=upcoming` embedded JSON | ~2 | Low volume. |
+| OpenSea Drops | `/drops` embedded query results | 0 today | Parser verified on a shifted fixture. |
+| LaunchMyNFT | `__NEXT_DATA__.featuredCollections` | ~7 | Already-minting featured collections. |
+| Highlight | `api.highlight.xyz/collection/discover?sort=recent` | ~50 | Live self-serve editions, mostly Base; some junk. |
+| Stargaze | `launchpad-api.cosmos.stargaze-apis.com/api/v1/minters` | ~4 | Slow and curated. |
+| objkt | `data.objkt.com/v3/graphql` open editions | ~29 | Tezos art open editions. |
+
+Dropped after the live check:
+
+| Source | Reason |
+|---|---|
+| CoinMarketCap upcoming | Newest of 361 entries is from Mar 2025 (dead Mintify feed). |
+| Magic Eden launchpad API | Last launch was 2026-02-20. |
+| NFTdroops, NFT Solana Calendar, Minty Score | Stale (Minty frozen since 2024-06-14). |
+| Syndic Labs | Their server fails to render the calendar. |
+| kyzzen.io, nftradius.com | Nothing new since October 2026. |
+| rarity.tools | Shut down (redirects to X). |
+| nftgo, dappradar, coingecko | Bot checks on pages that have no calendar data we need. |

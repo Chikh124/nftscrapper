@@ -1,0 +1,165 @@
+"""Offline checks: every adapter parses its saved fixture; dedupe/outbox/alerts/bot logic. Run: python -m unittest"""
+import json
+import pathlib
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest import mock
+
+from nftscraper import main
+from nftscraper.sources import SOURCES
+
+FIX = pathlib.Path(__file__).parent / "fixtures"
+KEYS = {"id", "name", "chain", "start", "price", "supply", "url", "twitter", "website"}
+EMPTY_OK = {"OpenSea Drops"}  # no upcoming OpenSea drops at fixture time
+FROZEN = datetime(2026, 11, 28, 12, tzinfo=timezone.utc)  # fixture date: date-filtering parsers see this as "now"
+
+
+def fixture(s):
+    mod = s.__name__.rsplit(".", 1)[1]
+    return next(FIX.glob(f"{mod}.*")).read_text()
+
+
+class FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return FROZEN.astimezone(tz) if tz else FROZEN.replace(tzinfo=None)
+
+
+class Adapters(unittest.TestCase):
+    def test_parse_fixtures(self):
+        for s in SOURCES:
+            with self.subTest(s.NAME), mock.patch.object(s, "datetime", FrozenDatetime, create=True):
+                items = s.parse(fixture(s))
+                self.assertTrue(items or s.NAME in EMPTY_OK, "parsed nothing")
+                self.assertGreaterEqual(s.INTERVAL, 10 * 60)  # politeness floor
+                for m in items:
+                    self.assertTrue(KEYS <= set(m) <= KEYS | {"followers"}, set(m) ^ KEYS)
+                    self.assertTrue(m["name"] and m["url"])
+                    if m["start"]:
+                        self.assertRegex(m["start"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+                self.assertEqual(len({m["id"] for m in items}), len(items), "duplicate ids")
+
+
+def mint(name, start=None, chain="Ethereum", **kw):
+    return {"id": name, "name": name, "chain": chain, "start": start, "price": None,
+            "supply": None, "url": "https://x.test", "twitter": None, "website": None, **kw}
+
+
+class Pipeline(unittest.TestCase):
+    def setUp(self):
+        self.db = main.connect(":memory:")
+        self.sent = []  # (chat_id, text, buttons)
+        patches = [mock.patch.object(main, "send", lambda db, cid, text, b=None: self.sent.append((cid, text, b))),
+                   mock.patch.object(main, "http", return_value=""),
+                   mock.patch.object(main, "allowed", return_value=True),
+                   mock.patch.object(main.time, "sleep")]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def sub(self, cid=1, **cols):
+        self.db.execute("INSERT INTO subs(chat_id) VALUES(?)", (cid,))
+        for k, v in cols.items():
+            self.db.execute(f"UPDATE subs SET {k}=? WHERE chat_id=?", (v, cid))
+
+    def fake(self, name, items):
+        src = mock.Mock(spec=["NAME", "URL", "INTERVAL", "parse"], NAME=name, URL="https://f.test/", INTERVAL=600)
+        src.parse.return_value = items
+        return src
+
+    def run_tick(self, *srcs):
+        with mock.patch.object(main, "SOURCES", list(srcs)), mock.patch.object(main, "digest"):
+            main.tick(self.db, {s.NAME: 0 for s in srcs})
+
+    def test_dedupe_and_idempotent(self):
+        self.assertEqual(main.ingest(self.db, "A", [mint("Cool Cats!"), mint("Other")])[0], 2)
+        self.assertEqual(main.ingest(self.db, "B", [mint("cool cats"), mint("Other")]), (0, [], []))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM mints").fetchone()[0], 2)
+        self.assertEqual(self.db.execute("SELECT sources FROM mints WHERE key='coolcats'").fetchone()[0], "A,B")
+
+    def test_date_rules(self):
+        main.ingest(self.db, "A", [mint("X", "2026-12-01T00:00:00Z")])  # day-only
+        self.assertEqual(main.ingest(self.db, "B", [mint("X", "2026-12-01T18:00:00Z")])[1], [])  # precision: no move
+        self.assertEqual(main.ingest(self.db, "A", [mint("X", "2026-12-01T00:00:00Z")])[1], [])  # no flip back
+        self.assertEqual(main.ingest(self.db, "C", [mint("X", "2026-12-09T10:00:00Z")])[1], [])  # other source: ignored
+        self.assertEqual(main.ingest(self.db, "B", [mint("X", "2026-12-02T18:00:00Z")])[1], ["x"])  # owner moved it
+        self.assertEqual(self.db.execute("SELECT start FROM mints").fetchone()[0], "2026-12-02T18:00:00Z")
+
+    def test_merge_fills_gaps(self):
+        main.ingest(self.db, "A", [mint("X")])
+        main.ingest(self.db, "B", [mint("X", twitter="https://x.com/x", followers=5000)])
+        data = json.loads(self.db.execute("SELECT data FROM mints").fetchone()[0])
+        self.assertEqual((data["twitter"], data["followers"], data["url"]), ("https://x.com/x", 5000, "https://x.test"))
+
+    def test_seed_silently_then_notify_once_batched(self):
+        self.sub()
+        src = self.fake("Fake", [mint("Old")])
+        self.run_tick(src)
+        self.assertEqual(self.sent, [])
+        src.parse.return_value = [mint("Old"), mint("Brand New", "2026-12-24T10:00:00Z"), mint("Also New")]
+        self.run_tick(src)
+        self.assertEqual(len(self.sent), 1)  # both cards in one message
+        self.assertIn("Brand New", self.sent[0][1])
+        self.assertIn("Also New", self.sent[0][1])
+        self.assertEqual(len(self.sent[0][2]), 1)  # 🔔 button only for the dated one
+        self.run_tick(src)
+        self.assertEqual(len(self.sent), 1)  # outbox drained, nothing re-sent
+
+    def test_filters_chain_quality_quiet(self):
+        self.sub(1, chains="solana")
+        self.sub(2, quality=1)
+        self.sub(3, quiet=1)
+        src = self.fake("Fake", [])
+        self.run_tick(src)
+        src.parse.return_value = [mint("SolThing", chain="SOL"), mint("EthThing", twitter="https://x.com/e")]
+        self.run_tick(src)
+        got = {cid: text for cid, text, _ in self.sent}
+        self.assertEqual(set(got), {1, 2})
+        self.assertIn("SolThing", got[1])
+        self.assertNotIn("EthThing", got[1])
+        self.assertIn("EthThing", got[2])
+        self.assertNotIn("SolThing", got[2])
+
+    def test_hot_alert_on_third_calendar(self):
+        self.sub()
+        for name in "ABC":
+            self.run_tick(self.fake(name, [mint("Hyped")]))
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("🔥", self.sent[0][1])
+
+    def test_alert_once_after_three_failures(self):
+        self.sub()
+        src = self.fake("Bad", [])
+        src.parse.side_effect = ValueError("layout changed")
+        for _ in range(5):
+            self.run_tick(src)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("layout changed", self.sent[0][1])
+
+    def test_reminders(self):
+        self.sub()
+        start = (datetime.now(timezone.utc) + timedelta(minutes=50)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        main.ingest(self.db, "A", [mint("Soon", start)], seed=True)
+        rowid = self.db.execute("SELECT rowid FROM mints").fetchone()[0]
+        with mock.patch.object(main, "tg"):
+            main.callback(self.db, {"id": "q", "data": f"r:{rowid}", "message": {"chat": {"id": 1}}})
+        main.remind(self.db)
+        main.remind(self.db)
+        self.assertEqual(len(self.sent), 1)  # 1h reminder, once
+        self.assertIn("⏰", self.sent[0][1])
+
+    def test_commands(self):
+        main.ingest(self.db, "A", [mint("Alpha Pass", (datetime.now(timezone.utc) + timedelta(hours=2))
+                                         .strftime("%Y-%m-%dT%H:%M:%SZ"), chain="solana")], seed=True)
+        for text in ("/start", "/chains sol, base", "/week", "/search alpha", "/quality on", "/hot", "/status"):
+            main.handle(self.db, {"chat": {"id": 7}, "text": text})
+        out = [t for _, t, _ in self.sent]
+        self.assertIn("solana,base", out[1])
+        self.assertIn("Alpha Pass", out[2])
+        self.assertIn("Alpha Pass", out[3])
+        self.assertIn("on", out[4])
+        self.assertIn("Nothing found", out[5])  # quality on + no socials -> filtered out
+
+
+if __name__ == "__main__":
+    unittest.main()
