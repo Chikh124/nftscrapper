@@ -1,5 +1,8 @@
 """Offline checks: every adapter parses its saved fixture; dedupe/outbox/alerts/bot logic. Run: python -m unittest"""
+import hashlib
+import hmac
 import json
+import os
 import pathlib
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -87,6 +90,13 @@ class Pipeline(Base):
         self.assertEqual(main.ingest(self.db, "B", [mint("X", "2026-12-02T18:00:00Z")])[1], ["x"])  # owner moved it
         self.assertEqual(self.db.execute("SELECT start FROM mints").fetchone()[0], "2026-12-02T18:00:00Z")
 
+    def test_same_name_twice_in_one_source_does_not_flip_flop(self):
+        twice = [mint("Fomo", "2026-12-01T13:00:00Z"), mint("Fomo", "2026-12-01T12:00:00Z")]
+        main.ingest(self.db, "A", twice)
+        for _ in range(3):
+            self.assertEqual(main.ingest(self.db, "A", twice)[1], [])
+        self.assertEqual(self.db.execute("SELECT start FROM mints").fetchone()[0], "2026-12-01T13:00:00Z")
+
     def test_merge_fills_gaps(self):
         main.ingest(self.db, "A", [mint("X")])
         main.ingest(self.db, "B", [mint("X", twitter="https://x.com/x", followers=5000)])
@@ -161,6 +171,36 @@ class Pipeline(Base):
         self.assertIn("Alpha Pass", out[3])
         self.assertIn("on", out[4])
         self.assertIn("Nothing found", out[5])  # quality on + no socials -> filtered out
+
+
+class Integrations(Base):
+    def test_webhook_signed_payload_per_event(self):
+        posted = []
+        main.http.side_effect = lambda url, data=None, **k: data and posted.append((url, data, k["headers"])) or ""
+        src = self.fake("A", [])
+        self.run_tick(src)  # seed
+        src.parse.return_value = [mint("Hook Me", "2026-12-24T10:00:00Z", chain="base")]
+        env = {"WEBHOOK_URLS": "https://a.test/h, https://b.test/h", "WEBHOOK_SECRET": "s3"}
+        with mock.patch.dict(os.environ, env):
+            self.run_tick(src)
+        self.assertEqual([u for u, _, _ in posted], ["https://a.test/h", "https://b.test/h"])
+        url, body, headers = posted[0]
+        self.assertEqual(headers["X-Signature"], "sha256=" + hmac.new(b"s3", body, hashlib.sha256).hexdigest())
+        ev = json.loads(body)
+        self.assertEqual(ev["event"], "new")
+        self.assertEqual((ev["mints"][0]["name"], ev["mints"][0]["chain"], ev["mints"][0]["start"]),
+                         ("Hook Me", "base", "2026-12-24T10:00:00Z"))
+
+    def test_feed(self):
+        future = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        main.ingest(self.db, "A", [mint("Sol One", future, chain="solana"), mint("Eth One", future, chain="ethereum"),
+                                   mint("Gone", "2020-01-01T10:00:00Z", chain="solana")], seed=True)
+        self.db.execute("UPDATE mints SET enriched=1")
+        f = main.feed(self.db, "")
+        self.assertEqual(f["version"], "https://jsonfeed.org/version/1.1")
+        self.assertEqual({i["title"] for i in f["items"]}, {"Sol One", "Eth One"})  # past mint dropped
+        self.assertEqual([i["title"] for i in main.feed(self.db, "chain=sol")["items"]], ["Sol One"])
+        self.assertEqual(main.feed(self.db, "limit=1")["items"][0]["_mint"]["links"]["source"], "https://x.test")
 
 
 class Enrichment(Base):

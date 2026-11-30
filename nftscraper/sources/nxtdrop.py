@@ -41,7 +41,7 @@ def num(v):
 def parse(text):
     data, out = json.loads(text), []
     for ent, rows in data.items():
-        for d in rows:
+        for d in sorted(rows, key=lambda d: d["id"], reverse=True):  # ids grow with time: newest listing wins on dupes
             ep = ent == "ExternalProject"
             slug = re.sub(r"-\d{10,}$", "", d.get("slug") or "")  # external slugs carry a ms timestamp
             price = d.get("private_mint_price") if not ep else None

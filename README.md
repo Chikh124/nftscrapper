@@ -9,7 +9,7 @@ Pure Python 3.12 stdlib, plus Playwright and Chrome only to refresh nftcalendar.
 ## Run
 
 ```bash
-cp .env.example .env              # TELEGRAM_BOT_TOKEN, optional ADMIN_CHAT_ID, BOT_TZ
+cp .env.example .env              # TELEGRAM_BOT_TOKEN; optional ADMIN_CHAT_ID, BOT_TZ, WEBHOOK_*, FEED_*
 python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m nftscraper once   # fetch every source once, no Telegram (smoke test)
 .venv/bin/python -m nftscraper        # run forever: scheduler + bot
@@ -55,6 +55,34 @@ What it sends:
 
 The first run of each source only seeds the DB. Notifications go through an outbox (`mints.notified`),
 so a crash re-sends rather than loses them. A Telegram 429 waits `retry_after` and retries.
+
+## Webhook and JSON feed
+
+For use outside Telegram. Both are off until configured in `.env`.
+
+**Webhook.** Set `WEBHOOK_URLS=https://a.example/hook,https://b.example/hook`. The bot POSTs the same events the
+Telegram alerts carry:
+
+```json
+{"event": "new | date_changed | hot",
+ "mints": [{"id": "fomofuzz", "name": "FomoFuZZ", "chain": "ethereum", "start": "2026-11-30T13:00:00Z",
+            "date_only": false, "price": "Free", "supply": null, "contract": "0x4d5c…d1d3", "verified": true,
+            "twitter_followers": 157, "twitter_dead": false, "twitter_joined": "2026-10-21",
+            "sources": ["NFT Calendar", "NXT Drop", "NFT Drop List"], "score": 9.2,
+            "first_seen": "2026-11-28T20:42:03+00:00",
+            "links": {"source": "…", "website": "…", "twitter": "…", "discord": "…", "market": "…"}}]}
+```
+
+With `WEBHOOK_SECRET` set, each request carries `X-Signature: sha256=<HMAC-SHA256 of the raw body>`. A failed POST
+is retried once and then logged. Anything missed is still available in the feed.
+
+**JSON feed.** Set `FEED_PORT=8787` and `GET /feed.json` returns upcoming, enriched mints, newest first. The format
+is [JSON Feed 1.1](https://jsonfeed.org), so feed readers accept it as-is, and each item's `_mint` field holds the
+object shown above.
+- **Filters:** `?chain=sol` and `?limit=50` (500 max).
+- **Polling:** dedupe on `id`.
+- **Binding:** it listens on `127.0.0.1` by default. Set `FEED_HOST=0.0.0.0` to expose it.
+- **Auth:** with `FEED_TOKEN` set, a request needs `?token=` or `Authorization: Bearer`.
 
 ## Sources (live data, checked 2026-11-28)
 

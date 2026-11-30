@@ -3,6 +3,8 @@
 python -m nftscraper        # run forever (scheduler + bot)
 python -m nftscraper once   # fetch every source once, print counts, no Telegram
 """
+import hashlib
+import hmac
 import html
 import json
 import logging
@@ -12,12 +14,14 @@ import random
 import re
 import sqlite3
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import urllib.robotparser
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
 from .sources import SOURCES
@@ -114,10 +118,13 @@ def key(m, src):
 def ingest(db, src, items, seed=False):
     """Upsert parsed mints. New rows are queued for broadcast (notified=0) unless seeding.
     Returns (new_count, moved_keys, hot_keys)."""
-    new, moved, hot = 0, [], []
+    new, moved, hot, seen = 0, [], [], set()
     now = utcnow().isoformat(timespec="seconds")
     for m in items:
         k = key(m, src)
+        if k in seen:  # same project listed twice by one source: both dates would flip-flop every run
+            continue
+        seen.add(k)
         row = db.execute("SELECT start, sources, data, start_src FROM mints WHERE key=?", (k,)).fetchone()
         if row is None:
             db.execute("INSERT INTO mints(key, name, chain, start, data, sources, first_seen, start_src, notified) "
@@ -365,10 +372,11 @@ def send_cards(db, chat_id, rows, tag, header=None):
         send(db, chat_id, "\n\n".join(cards), b)
 
 
-def notify(db, keys, tag, loud_only=False):
-    """Send these mints to every subscriber whose filters match. loud_only: skip /quiet subscribers."""
+def notify(db, keys, tag, event, loud_only=False):
+    """Send these mints to every subscriber whose filters match (loud_only: skip /quiet ones) and to webhooks."""
     if not keys:
         return
+    webhook(db, event, keys)
     rows = load(db, f"key IN ({','.join('?' * len(keys))})", keys)
     for sub in subs(db):
         if loud_only and sub[3]:
@@ -376,6 +384,98 @@ def notify(db, keys, tag, loud_only=False):
         mine = [r for r in rows if wants(sub, r)]
         if mine:
             send_cards(db, sub[0], mine, tag)
+
+
+# ---------- webhook + JSON feed ----------
+
+def export(db, where, args=(), order="first_seen DESC", limit=200):
+    """Mints as plain JSON objects: the shape both the webhook and the feed use."""
+    rows = db.execute(f"SELECT key, data, sources, chain, first_seen FROM mints WHERE {where} ORDER BY {order} LIMIT ?",
+                      (*args, limit)).fetchall()
+    out = []
+    for k, data, sources, chain, first_seen in rows:
+        m, srcs = json.loads(data), sources.split(",")
+        f = m.get("followers")
+        out.append({
+            "id": k, "name": m["name"], "chain": chain, "start": m.get("start"),
+            "date_only": dayonly(m.get("start")), "price": m.get("price"), "supply": m.get("supply"),
+            "contract": m.get("contract"), "verified": bool(m.get("verified")),
+            "twitter_followers": None if f == -1 else f, "twitter_dead": f == -1,
+            "twitter_joined": m.get("tw_joined"), "sources": srcs, "score": round(score(m, len(srcs)), 2),
+            "first_seen": first_seen,
+            "links": {"source": m["url"], **{x: m[x] for x in ("website", "twitter", "discord", "market") if m.get(x)}},
+        })
+    return out
+
+
+def webhook(db, event, keys):
+    """POST {"event", "mints"} to every WEBHOOK_URLS entry; signed with WEBHOOK_SECRET when set."""
+    urls = [u.strip() for u in os.environ.get("WEBHOOK_URLS", "").split(",") if u.strip()]
+    if not urls:
+        return
+    body = json.dumps({"event": event, "mints": export(db, f"key IN ({','.join('?' * len(keys))})", keys,
+                                                        "start IS NULL, start", len(keys))}).encode()
+    headers = {"Content-Type": "application/json"}
+    if os.environ.get("WEBHOOK_SECRET"):
+        sig = hmac.new(os.environ["WEBHOOK_SECRET"].encode(), body, hashlib.sha256).hexdigest()
+        headers["X-Signature"] = f"sha256={sig}"
+    for u in urls:
+        for attempt in (0, 1):
+            try:
+                http(u, data=body, timeout=10, headers=headers)
+                break
+            except Exception as ex:  # ponytail: one retry, no queue; /feed.json covers anything missed
+                log.warning("webhook %s failed (%s): %s", u, event, ex)
+
+
+def feed(db, query):
+    """JSON Feed 1.1 (jsonfeed.org) of upcoming, enriched mints, newest first. ?chain=solana&limit=50"""
+    q = urllib.parse.parse_qs(query)
+    where, args = future_or_tba()
+    where += " AND enriched=1"
+    if q.get("chain"):
+        where, args = where + " AND chain=?", (*args, chain_of(q["chain"][0]))
+    mints = export(db, where, args, limit=min(int((q.get("limit") or ["200"])[0]), 500))
+    return {"version": "https://jsonfeed.org/version/1.1", "title": "Upcoming NFT mints",
+            "home_page_url": "https://github.com/Chikh124/nftscrapper",
+            "items": [{"id": m["id"], "url": m["links"]["source"], "title": m["name"], "date_published": m["first_seen"],
+                       "content_text": f'{m["chain"] or "?"} · {m["start"] or "date TBA"} · on {len(m["sources"])} calendars',
+                       "_mint": m} for m in mints]}
+
+
+class FeedHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        token = os.environ.get("FEED_TOKEN")
+        given = urllib.parse.parse_qs(query).get("token", [""])[0] or \
+            self.headers.get("Authorization", "").removeprefix("Bearer ")
+        if path != "/feed.json":
+            return self.send_error(404)
+        if token and not hmac.compare_digest(given, token):
+            return self.send_error(401)
+        db = connect()
+        try:
+            body = json.dumps(feed(db, query)).encode()
+        except ValueError:
+            return self.send_error(400)
+        finally:
+            db.close()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/feed+json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+def serve_feed():
+    """GET /feed.json on FEED_PORT (off when unset)."""
+    if os.environ.get("FEED_PORT"):
+        addr = (os.environ.get("FEED_HOST", "127.0.0.1"), int(os.environ["FEED_PORT"]))
+        threading.Thread(target=ThreadingHTTPServer(addr, FeedHandler).serve_forever, daemon=True).start()
+        log.info("feed on http://%s:%d/feed.json", *addr)
 
 
 def admin(db, text):
@@ -388,7 +488,7 @@ def admin(db, text):
 def flush(db):
     """Outbox: announce queued new mints, then mark them. A crash before the UPDATE re-sends, never loses."""
     keys = [k for (k,) in db.execute("SELECT key FROM mints WHERE notified=0 AND enriched=1")]
-    notify(db, keys, "🆕 New mint", loud_only=True)
+    notify(db, keys, "🆕 New mint", "new", loud_only=True)
     db.executemany("UPDATE mints SET notified=1 WHERE key=?", [(k,) for k in keys])
     db.commit()
 
@@ -600,8 +700,8 @@ def tick(db, due):
             continue
         try:
             _, moved, hot = run_source(db, s)
-            notify(db, moved, "🔁 Date changed", loud_only=True)
-            notify(db, hot, f"🔥 Now on {HOT} calendars")
+            notify(db, moved, "🔁 Date changed", "date_changed", loud_only=True)
+            notify(db, hot, f"🔥 Now on {HOT} calendars", "hot")
         except Exception:
             pass  # logged + recorded in runs; health() decides whether to alert
         health(db, s)
@@ -634,6 +734,7 @@ def main():
             except Exception as ex:
                 print(f"{s.NAME}: ERROR {ex}")
         return
+    serve_feed()
     due = {s.NAME: next_due(db, s) for s in SOURCES}
     log.info("started; %d sources", len(SOURCES))
     while True:
