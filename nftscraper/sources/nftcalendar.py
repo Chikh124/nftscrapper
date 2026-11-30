@@ -38,7 +38,8 @@ def browser_session():
     prof = tempfile.mkdtemp()
     proc = subprocess.Popen([CHROME, "--headless=new", f"--user-agent={ua}", f"--remote-debugging-port={port}", f"--user-data-dir={prof}",
                              "--no-first-run", "--no-default-browser-check", "about:blank",
-                             *(["--no-sandbox"] if os.getuid() == 0 else [])],  # root in Docker
+                             *(["--no-sandbox"] if os.getuid() == 0 else []),  # root in Docker
+                             *(["--disable-dev-shm-usage"] if sys.platform == "linux" else [])],  # Docker's 64 MB /dev/shm
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         with sync_playwright() as p:
@@ -95,7 +96,17 @@ def fetch(http):
 
 
 def detail(http, m):
-    return parse_detail(get(http, m["url"]))
+    d = parse_detail(get(http, m["url"]))
+    for k, v in d.items():
+        if isinstance(v, str) and v.startswith("/out/"):  # "please be careful" interstitial: read the real target
+            time.sleep(2)
+            d[k] = out_target(get(http, BASE + v)) or BASE + v
+    return d
+
+
+def out_target(page):
+    t = re.search(r"You are heading to\s*<span[^>]*>\s*(https?://[^<\s]+)", page)
+    return t and html.unescape(t.group(1))
 
 
 def parse_detail(page):

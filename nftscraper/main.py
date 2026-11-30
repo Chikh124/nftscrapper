@@ -50,6 +50,7 @@ MIGRATIONS = [  # v2 columns; ALTER fails harmlessly once applied
 ]
 TW_TTL = 24 * 3600  # refresh follower counts daily
 NEW_ACCOUNT_DAYS = 30
+LINKS = (("source", "url"), ("website", "website"), ("twitter", "twitter"), ("discord", "discord"), ("market", "market"))
 CHAIN_ALIASES = {"sol": "solana", "eth": "ethereum", "bsc": "bnb", "bnb chain": "bnb", "base-coinbase": "base",
                  "matic": "polygon", "btc": "bitcoin", "ordinals": "bitcoin", "robinhood chain": "robinhood"}
 
@@ -98,7 +99,7 @@ def utcnow():
 
 def chain_of(s):
     s = (s or "").strip().lower()
-    return CHAIN_ALIASES.get(s, s) or None
+    return None if len(s) > 24 else CHAIN_ALIASES.get(s, s) or None  # longer = a parser grabbed stray text
 
 
 def dayonly(start):
@@ -155,6 +156,12 @@ def ingest(db, src, items, seed=False):
     return new, moved, hot
 
 
+def link(u):
+    """Only absolute http(s) URLs leave the bot: scraped values are untrusted, and Telegram rejects a whole
+    message over one bad href."""
+    return u if isinstance(u, str) and re.fullmatch(r"https?://[^\s<>\"']+", u) else None
+
+
 def score(m, n):
     """Hype: calendars listing it + log10 of twitter followers when a source gives them."""
     young = (account_days(m) or 999) < NEW_ACCOUNT_DAYS
@@ -171,7 +178,7 @@ def when(start):
 
 def fmt(m, srcs, tag="🆕 New mint"):
     e = lambda s: html.escape(str(s))
-    lines = [f"{tag}: <b>{e(m['name'])}</b>"]
+    lines = [f"{tag}: <b>{e(m['name'])}</b>" if tag else f"<b>{e(m['name'])}</b>"]
     if m.get("chain"):
         lines.append(f"⛓ {e(m['chain'])}")
     lines.append(f"🗓 {e(when(m.get('start')))}")
@@ -198,8 +205,8 @@ def fmt(m, srcs, tag="🆕 New mint"):
         hype.append(tw)
     if hype:
         lines.append(" · ".join(hype))
-    links = [f'<a href="{e(m["url"])}">{e(srcs[0])}</a>']
-    links += [f'<a href="{e(m[k])}">{k}</a>' for k in ("website", "twitter", "discord", "market") if m.get(k)]
+    links = [f'<a href="{e(m["url"])}">{e(srcs[0])}</a>' if link(m["url"]) else e(srcs[0])]
+    links += [f'<a href="{e(m[k])}">{k}</a>' for k in ("website", "twitter", "discord", "market") if link(m.get(k))]
     lines.append("🔗 " + " · ".join(links))
     return "\n".join(lines)
 
@@ -343,6 +350,11 @@ def send(db, chat_id, text, buttons=None):
                 db.commit()
             else:
                 log.warning("send to %s failed: %s", chat_id, ex)
+        except OSError as ex:  # DNS / connection blip: one retry, then give up on this message
+            if attempt == 0:
+                time.sleep(5)
+                continue
+            log.warning("send to %s failed: %s", chat_id, ex)
         except Exception as ex:
             log.warning("send to %s failed: %s", chat_id, ex)
         break
@@ -403,29 +415,99 @@ def export(db, where, args=(), order="first_seen DESC", limit=200):
             "twitter_followers": None if f == -1 else f, "twitter_dead": f == -1,
             "twitter_joined": m.get("tw_joined"), "sources": srcs, "score": round(score(m, len(srcs)), 2),
             "first_seen": first_seen,
-            "links": {"source": m["url"], **{x: m[x] for x in ("website", "twitter", "discord", "market") if m.get(x)}},
+            "links": {x: link(m.get(y)) for x, y in LINKS if link(m.get(y))},
         })
     return out
 
 
+EVENTS = {"new": ("New mint", 0x5865F2), "date_changed": ("Date changed", 0xE0A030), "hot": (f"Now on {HOT} calendars", 0xE05A47)}
+DISCORD = re.compile(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/")
+
+
+def post(url, body, headers):
+    """POST with one retry; a Discord 429 waits its retry_after first."""
+    host = urllib.parse.urlsplit(url).netloc  # never log the URL itself: webhook URLs carry their secret
+    for attempt in (0, 1):
+        try:
+            return http(url, data=body, timeout=10, headers={"Content-Type": "application/json", **headers})
+        except urllib.error.HTTPError as ex:
+            wait = json.loads(ex.read() or b"{}").get("retry_after", 2) if ex.code == 429 else 2
+            log.warning("webhook %s failed: %s", host, ex)
+            if ex.code < 500 and ex.code != 429:
+                return  # our payload is wrong; retrying won't help
+        except Exception as ex:  # ponytail: one retry, no queue; /feed.json covers anything missed
+            log.warning("webhook %s failed: %s", host, ex)
+            wait = 2
+        if attempt == 0:
+            time.sleep(min(float(wait), 30))
+
+
+def chain_label(c):
+    return "Chain unknown" if not c else c.upper() if len(c) <= 3 else c.title()
+
+
+def discord_embed(m, color):
+    """One mint as a Discord embed. <t:…> timestamps render in each reader's own timezone."""
+    when_ = "date TBA" if not m["start"] else ts(m["start"]).strftime("%d %b %Y") if m["date_only"] else \
+        f"<t:{int(ts(m['start']).timestamp())}:f> · <t:{int(ts(m['start']).timestamp())}:R>"
+    fields = [("Price", m["price"]), ("Supply", m["supply"]),
+              ("Calendars", f"{len(m['sources'])}: {', '.join(m['sources'])}" if len(m["sources"]) > 1 else None)]
+    f, joined = m["twitter_followers"], m["twitter_joined"]
+    if m["twitter_dead"]:
+        fields.append(("X", "account not found"))
+    elif f is not None:
+        days = account_days({"tw_joined": joined})
+        age = f" · account {days} days old" if days is not None and days < NEW_ACCOUNT_DAYS else \
+            f" · since {joined[:7]}" if joined else ""
+        fields.append(("X followers", f"{f:,}{age}"))
+    if m["contract"]:
+        fields.append(("Contract", f"`{m['contract']}`"))
+    names = {"source": m["sources"][0], "website": "Website", "twitter": "X", "discord": "Discord", "market": "Market"}
+    links = " · ".join(f"[{names[k]}]({u})" for k, u in m["links"].items())
+    embed = {"title": m["name"][:256], "url": m["links"].get("source"), "color": color,
+             "description": "\n".join(x for x in (f"{chain_label(m['chain'])} · {when_}",
+                                                  "Verified by its submitter" if m["verified"] else None, links) if x),
+             "fields": [{"name": n, "value": str(v)[:1024], "inline": n not in ("Contract", "Calendars")}
+                        for n, v in fields if v not in (None, "")]}
+    return {k: v for k, v in embed.items() if v not in (None, [])}  # Discord rejects nulls
+
+
+def discord(url, event, mints):
+    """Discord webhooks only take their own format: <= 10 embeds and 6000 embed chars per message."""
+    title, color = EVENTS[event]
+    chunks, size = [[]], 0
+    for m in mints:
+        e = discord_embed(m, color)
+        n = len(e["title"]) + len(e["description"]) + sum(len(f["name"]) + len(f["value"]) for f in e.get("fields", []))
+        if len(chunks[-1]) == 10 or size + n > 5500:
+            chunks.append([])
+            size = 0
+        chunks[-1].append(e)
+        size += n
+    for i, embeds in enumerate(chunks):
+        if i:
+            time.sleep(1)  # webhooks allow ~5 requests / 2 s
+        body = {"content": f"**{title}**" + (f" · {len(embeds)}" if len(embeds) > 1 else ""), "embeds": embeds,
+                "allowed_mentions": {"parse": []}}  # a mint called "@everyone" must not ping the server
+        post(url, json.dumps(body).encode(), {})
+
+
 def webhook(db, event, keys):
-    """POST {"event", "mints"} to every WEBHOOK_URLS entry; signed with WEBHOOK_SECRET when set."""
+    """POST {"event", "mints"} to every WEBHOOK_URLS entry (signed with WEBHOOK_SECRET when set);
+    Discord webhook URLs get Discord embeds instead."""
     urls = [u.strip() for u in os.environ.get("WEBHOOK_URLS", "").split(",") if u.strip()]
     if not urls:
         return
-    body = json.dumps({"event": event, "mints": export(db, f"key IN ({','.join('?' * len(keys))})", keys,
-                                                        "start IS NULL, start", len(keys))}).encode()
-    headers = {"Content-Type": "application/json"}
+    mints = export(db, f"key IN ({','.join('?' * len(keys))})", keys, "start IS NULL, start", len(keys))
+    body = json.dumps({"event": event, "mints": mints}).encode()
+    headers = {}
     if os.environ.get("WEBHOOK_SECRET"):
-        sig = hmac.new(os.environ["WEBHOOK_SECRET"].encode(), body, hashlib.sha256).hexdigest()
-        headers["X-Signature"] = f"sha256={sig}"
+        headers["X-Signature"] = "sha256=" + hmac.new(os.environ["WEBHOOK_SECRET"].encode(), body, hashlib.sha256).hexdigest()
     for u in urls:
-        for attempt in (0, 1):
-            try:
-                http(u, data=body, timeout=10, headers=headers)
-                break
-            except Exception as ex:  # ponytail: one retry, no queue; /feed.json covers anything missed
-                log.warning("webhook %s failed (%s): %s", u, event, ex)
+        if DISCORD.match(u):
+            discord(u, event, mints)
+        else:
+            post(u, body, headers)
 
 
 def feed(db, query):
@@ -435,10 +517,10 @@ def feed(db, query):
     where += " AND enriched=1"
     if q.get("chain"):
         where, args = where + " AND chain=?", (*args, chain_of(q["chain"][0]))
-    mints = export(db, where, args, limit=min(int((q.get("limit") or ["200"])[0]), 500))
+    mints = export(db, where, args, limit=max(1, min(int((q.get("limit") or ["200"])[0]), 500)))
     return {"version": "https://jsonfeed.org/version/1.1", "title": "Upcoming NFT mints",
             "home_page_url": "https://github.com/Chikh124/nftscrapper",
-            "items": [{"id": m["id"], "url": m["links"]["source"], "title": m["name"], "date_published": m["first_seen"],
+            "items": [{"id": m["id"], "url": m["links"].get("source"), "title": m["name"], "date_published": m["first_seen"],
                        "content_text": f'{m["chain"] or "?"} · {m["start"] or "date TBA"} · on {len(m["sources"])} calendars',
                        "_mint": m} for m in mints]}
 
@@ -534,16 +616,21 @@ def digest(db):
     for sub in subs(db):
         rows = top(db, sub)
         if rows:
-            send_cards(db, sub[0], rows, "⭐", header=f"☀️ <b>Daily digest {today}</b>: top mints, next 48h")
+            send_cards(db, sub[0], rows, "", header=f"<b>Daily digest, {datetime.now(TZ):%d %b}</b>\n"
+                                                     "Top mints of the next 48 hours, ranked by calendars and followers")
 
 
 # ---------- bot commands ----------
 
-HELP = ("I post new upcoming NFT mints from the main NFT calendars as soon as they show up.\n\n"
-        "/upcoming: next mints\n/today, /week: dated mints\n/hot: most hyped (calendars + followers)\n"
-        "/search name\n/chains solana base: only these chains (/chains all resets)\n"
-        "/quality on|off: skip mints without socials, under 500 followers or with a <30d X account\n/quiet on|off: only digest, 🔥 alerts and reminders\n"
-        "/status: source health\n/stop: unsubscribe\n\nTap 🔔 under a mint to get reminded before it starts.")
+HELP = (f"New NFT mints from {len(SOURCES)} calendars, with chain, date, price, supply and X followers. "
+        "Each calendar is checked every 15 minutes to 2 hours.\n\n"
+        "/upcoming · next mints\n/today, /week · dated mints in that window\n"
+        "/hot · ranked by calendars listing it and X followers\n/search name · find a mint\n"
+        "/chains solana base · only these chains, /chains all to reset\n"
+        "/quality on · skip mints with no socials, under 500 followers or an X account younger than 30 days\n"
+        "/quiet on · only the daily digest, 🔥 alerts and reminders\n"
+        "/status · source health\n/stop · unsubscribe\n\n"
+        "Tap 🔔 under a mint for a reminder before it starts")
 
 
 def sub_of(db, cid):
@@ -551,10 +638,10 @@ def sub_of(db, cid):
         or (cid, None, 0, 0)
 
 
-def listing(db, cid, rows, empty="Nothing found."):
+def listing(db, cid, rows, empty="Nothing found"):
     rows = [r for r in rows if wants(sub_of(db, cid), r)][:10]
     if rows:
-        send_cards(db, cid, rows, "⏳")
+        send_cards(db, cid, rows, "")
     else:
         send(db, cid, empty)
 
@@ -581,24 +668,24 @@ def handle(db, msg):
     if cmd == "/start":
         db.execute("INSERT OR IGNORE INTO subs(chat_id) VALUES(?)", (cid,))
         db.commit()
-        send(db, cid, "✅ Subscribed.\n\n" + HELP)
+        send(db, cid, "Subscribed\n\n" + HELP)
     elif cmd == "/stop":
         db.execute("DELETE FROM subs WHERE chat_id=?", (cid,))
         db.commit()
-        send(db, cid, "Unsubscribed. /start to come back.")
+        send(db, cid, "Unsubscribed · /start to subscribe again")
     elif cmd == "/upcoming":
-        listing(db, cid, load(db, w, a), "Nothing tracked yet, give me a few minutes.")
+        listing(db, cid, load(db, w, a), "Nothing tracked yet, the first poll takes a few minutes")
     elif cmd in ("/today", "/week"):
         end = datetime.now(TZ).replace(hour=0, minute=0, second=0) + timedelta(days=1 if cmd == "/today" else 7)
         listing(db, cid, load(db, f"start IS NOT NULL AND {w} AND start < ?",
                               (*a, end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M"))),
-                "No dated mints in that window.")
+                "No dated mints in this window")
     elif cmd == "/hot":
         rows = sorted(load(db, w, a), key=lambda r: -score(r[1], len(r[2])))
         listing(db, cid, rows)
     elif cmd == "/search":
         listing(db, cid, load(db, "name LIKE ?", (f"%{arg}%",), order="first_seen DESC") if arg else [],
-                "Usage: /search name" if not arg else "Nothing found.")
+                "Usage: /search name" if not arg else "Nothing found")
     elif cmd == "/chains":
         if arg:
             chains = None if arg.lower() == "all" else ",".join(chain_of(c) for c in re.split(r"[\s,]+", arg) if c)
@@ -614,7 +701,7 @@ def handle(db, msg):
             db.execute(f"UPDATE subs SET {cmd[1:]}=? WHERE chat_id=?", (int(arg == "on"), cid))
             db.commit()
         on = sub_of(db, cid)[2 if cmd == "/quality" else 3]
-        send(db, cid, f"{cmd[1:]}: <b>{'on' if on else 'off'}</b> ({cmd} on|off)")
+        send(db, cid, f"{cmd[1:].title()} mode: <b>{'on' if on else 'off'}</b> · {cmd} on|off")
     elif cmd == "/status":
         send(db, cid, status_text(db))
     elif cmd.startswith("/"):
@@ -691,7 +778,7 @@ def health(db, s):
     if len(last) >= 3 and all(e for _, e in last[:3]) and (len(last) == 3 or not last[3][1]):
         admin(db, f"⚠️ {html.escape(s.NAME)} failed 3 runs in a row: {html.escape(last[0][1][:200])}")
     elif len(last) >= 3 and all(i == 0 and not e for i, e in last[:2]) and last[2][0]:
-        admin(db, f"⚠️ {html.escape(s.NAME)} returned 0 items twice after {last[2][0]}: layout change?")
+        admin(db, f"⚠️ {html.escape(s.NAME)} returned 0 items twice after {last[2][0]}, its layout probably changed")
 
 
 def tick(db, due):

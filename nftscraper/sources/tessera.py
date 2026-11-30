@@ -30,6 +30,11 @@ def day(label, near):
     return None
 
 
+def chain(label):
+    """Last row on the page can pick up footer text ("Sign in to see exact UTC mint times...") as its chain."""
+    return CHAINS.get(label.lower()) or (label if re.fullmatch(r"[A-Za-z][\w .-]{0,19}", label) else None)
+
+
 def parse(text):
     rsc = "".join(json.loads(f'"{c}"') for c in re.findall(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)', text, re.S))
     near = int((re.search(r'"(20\d\d)-\d\d-\d\dT', rsc) or re.search(r"© (20\d\d)", text)).group(1))
@@ -48,7 +53,7 @@ def parse(text):
         out.append({
             "id": key,
             "name": texts[0],
-            "chain": CHAINS.get(texts[1].lower(), texts[1]) if len(texts) > 1 else None,
+            "chain": chain(texts[1]) if len(texts) > 1 else None,
             "start": f"{hhmm[:10]}T{t}:00Z" if t else f"{cur.isoformat()}T00:00:00Z",  # day-only: midnight UTC
             "price": None,
             "supply": None,

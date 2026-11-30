@@ -191,6 +191,45 @@ class Integrations(Base):
         self.assertEqual((ev["mints"][0]["name"], ev["mints"][0]["chain"], ev["mints"][0]["start"]),
                          ("Hook Me", "base", "2026-12-24T10:00:00Z"))
 
+    def test_discord_embeds(self):
+        posted = []
+        main.http.side_effect = lambda url, data=None, **k: data and posted.append((url, json.loads(data))) or ""
+        names = ["@everyone party"] + [f"Mint {i}" for i in range(11)]
+        main.ingest(self.db, "A", [mint(n, "2026-12-24T10:00:00Z", website="javascript:alert(1)",
+                                        twitter="https://x.com/a", followers=12500, contract="0x" + "a" * 40)
+                                   for n in names], seed=True)
+        main.ingest(self.db, "B", [mint("Mint 0", "2026-12-24T00:00:00Z")])  # 2 calendars
+        hook = "https://discord.com/api/webhooks/123/secret-token"
+        with mock.patch.dict(os.environ, {"WEBHOOK_URLS": hook}), self.assertLogs("nftscraper", "WARNING") as logs:
+            main.webhook(self.db, "new", [main.key({"name": n}, "A") for n in names])
+            main.log.warning("end")
+        self.assertEqual([len(b["embeds"]) for _, b in posted], [10, 2])  # max 10 embeds per message
+        self.assertTrue(all(u == hook and b["allowed_mentions"] == {"parse": []} for u, b in posted))
+        e = next(e for _, b in posted for e in b["embeds"] if e["title"] == "Mint 0")
+        self.assertIn("<t:1798106400:f>", e["description"])  # reader's own timezone
+        self.assertNotIn("javascript", json.dumps(posted))
+        self.assertEqual({f["name"]: f["value"] for f in e["fields"]}["X followers"], "12,500")
+        self.assertIn("A, B", {f["name"]: f["value"] for f in e["fields"]}["Calendars"])
+        self.assertLessEqual(max(len(json.dumps(b)) for _, b in posted), 6000 + 2000)
+        self.assertNotIn("secret-token", "\n".join(logs.output))
+
+    def test_links_are_absolute_http_only(self):
+        for u, ok in [("https://a.io/x?y=1", True), ("/out/foo/", False), ("javascript:alert(1)", False),
+                      ('https://a.io/"><b>', False), (None, False)]:
+            self.assertEqual(bool(main.link(u)), ok, u)
+
+    def test_tessera_chain_ignores_footer_text(self):
+        from nftscraper.sources import tessera
+        self.assertEqual(tessera.chain("RH"), "Robinhood")
+        self.assertEqual(tessera.chain("Monad"), "Monad")
+        self.assertIsNone(tessera.chain("Sign in to see exact UTC mint times, phases, prices, mint links"))
+
+    def test_nftcalendar_out_page(self):
+        from nftscraper.sources import nftcalendar
+        page = 'You are heading to <span class="text-gray-500">https://www.etherarchive.xyz/</span>'
+        self.assertEqual(nftcalendar.out_target(page), "https://www.etherarchive.xyz/")
+        self.assertIsNone(nftcalendar.out_target("<html>changed layout</html>"))
+
     def test_feed(self):
         future = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
         main.ingest(self.db, "A", [mint("Sol One", future, chain="solana"), mint("Eth One", future, chain="ethereum"),
