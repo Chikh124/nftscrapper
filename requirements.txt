@@ -1,0 +1,1 @@
+playwright==1.65.2  # only for the nftcalendar.io source (drives Chrome to refresh its cookie)

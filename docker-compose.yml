@@ -1,0 +1,8 @@
+services:
+  nftscraper:
+    build: .
+    env_file: .env
+    environment: {FEED_HOST: 0.0.0.0}  # feed reachable via the published port (only if FEED_PORT is set)
+    ports: ["127.0.0.1:8787:8787"]
+    volumes: ["./data:/app/data"]
+    restart: unless-stopped

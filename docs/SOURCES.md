@@ -1,48 +1,38 @@
-# NFT mint sources — research (2026-11-28)
+# Sources
 
-Every site below was probed directly (plain HTTP with a browser User-Agent, plus a real
-browser for the Cloudflare-protected ones). Status is as of 2026-11-28.
+Checked live on 2026-11-30. Every source below returns mints dated in the future or still minting.
 
-**Key finding:** most of the classic "NFT calendar" sites are dead, stale or behind
-bot challenges in late 2026. The reliable, fresh signal now comes from the
-**marketplaces/launchpads that host the mints** (OpenSea Drops, Magic Eden Launchpad, …),
-which also expose proper APIs. Calendars are a secondary layer.
+## In use
 
-## Tier 1 — official/public APIs (build first)
-
-| Source | Chains | Access | Endpoint | Notes |
-|---|---|---|---|---|
-| **OpenSea Drops** | ETH, Base, Polygon, Arbitrum, Abstract, ApeChain, … | Free API key (`X-API-KEY`) | `GET https://api.opensea.io/api/v2/drops?type=upcoming` (also `featured`, `recently_minted`; `chains`, `limit`, `cursor`) | Curated, high-quality. Returns 401 without key. Web page `opensea.io/drops` loads fine but use the API. |
-| **Magic Eden Launchpad** | Solana (+ some Abstract, etc.) | Public, no key | `GET https://api-mainnet.magiceden.dev/v2/launchpad/collections?offset=0&limit=200` | JSON with `symbol`, `name`, `price`, `size`, `launchDatetime`, `chainId`, `contractAddress`. Newest launch seen: 2026-02-20 → volume is low; poll infrequently. Website `magiceden.io` is behind Cloudflare — API only. BTC ordinals launchpad endpoint returned 503. |
-| **objkt.com** | Tezos | Public GraphQL | `https://data.objkt.com/v3/graphql` (`open_edition`, `open_edition_active`) | Tezos open editions with start/end times. Optional, if client wants Tezos. |
-| **Stargaze** | Cosmos | Public GraphQL | `https://graphql.mainnet.stargaze-apis.com/graphql` | Introspection did not answer to a plain POST; needs a closer look. Optional. |
-
-## Tier 2 — HTML/WordPress scraping (allowed, low volume)
-
-| Source | Chains | How | Current state |
+| Source | Endpoint | Typical items | Notes |
 |---|---|---|---|
-| **CoinMarketCap `/nft/upcoming/`** | multi | Next.js: parse `__NEXT_DATA__` → `props.pageProps.upcomingNFTs.upcomings` | Reachable (200), but list is **empty** right now. Cheap to keep watching. |
-| **Syndic Labs calendar** (`syndiclabs.com/calendar`) | ETH | Data is loaded client-side → find the XHR endpoint the page calls | Reachable. Need to capture the JSON endpoint. |
-| **LaunchMyNFT** (`launchmynft.io`) | SOL, ETH, Base, Sui, Abstract, … | Next.js `__NEXT_DATA__` / its collections API | Reachable. It is a self-serve launchpad → lots of low-quality launches; needs filtering. |
-| **NFT Solana Calendar** (`nftsolana.io`) | SOL | WordPress *The Events Calendar*: `GET /wp-json/tribe/events/v1/events` (JSON) | API works, but **0 upcoming events** — likely abandoned. Keep at a very low interval (daily). |
-| **NFTdroops** (`nftdroops.com`) | multi | WordPress HTML (REST API disabled; RSS only has blog posts) | Data looks stale/placeholder (2023 drops in "ended", identical counters). Low priority. |
-| **PREMINT** (`premint.xyz`) | ETH/multi | Allowlist platform; mint dates mostly behind sign-in | Useful signal of *pre*-announcement, but needs auth → out of MVP. |
+| nftcalendar.io | `/events/` + `/b/<chain>/` HTML, event pages for details | ~80 | Cloudflare JS challenge. Headless Chrome with a normal User-Agent passes it once, then plain HTTP reuses the `cf_clearance` cookie until a 403. Dates are day-only. Website buttons go through a `/out/<slug>/` warning page, and the real URL is read from it |
+| NXT Drop | `base44.app/api/apps/<id>/entities/{ExternalProject,Project}` | ~13 | Found in the page's HAR. A server-side `mint_date >= now - 12h` filter keeps each call around 5 KB. Some projects are listed twice, and the newest listing wins |
+| Alphabot | `/api/projectData/search?sort=mintDate` | ~20 | Projects added in the last two weeks, many on Robinhood Chain |
+| Tessera | `/calendar` HTML | ~13 | robots.txt disallows `/api/`. Name, chain and day without login. Details come from OpenSea or Alphabot when the row links there |
+| NFT Drop List | `/collections?status=upcoming`, embedded JSON | ~6 | Low volume |
+| OpenSea Drops | `/drops`, embedded query results | 0 to 5 | Often empty. Details from `/collection/<slug>/overview` |
+| LaunchMyNFT | `__NEXT_DATA__.featuredCollections` | ~7 | Collections already minting |
+| Highlight | `api.highlight.xyz/collection/discover?sort=recent` | ~50 | Open editions, mostly on Base. Few creators link an X account |
+| Stargaze | `launchpad-api.cosmos.stargaze-apis.com/api/v1/minters` | ~4 | Curated Cosmos launches. No socials published anywhere |
+| objkt | `data.objkt.com/v3/graphql`, open editions | ~30 | Tezos art. X handle taken from the artist's profile |
 
-## Tier 3 — blocked or dead (do NOT build in MVP)
+## Dropped
 
-| Source | Result | Decision |
-|---|---|---|
-| **nftcalendar.io** | 403 Cloudflare managed challenge even in a real browser (robots.txt, RSS, wp-json all blocked) | Most-cited calendar, but we will **not** bypass bot protection. Ask them for an API/feed or allowlisted access; otherwise skip. |
-| raritysniper.com | DNS does not resolve | Dead. |
-| nftmintradar.com | Redirects to an unrelated casino site | Dead / hijacked — never use. |
-| nftdropscalendar.com | Cloudflare 525 (origin SSL broken) | Dead. |
-| upcomingnft.net, drops.xyz, nftevening.com/nft-drops-calendar | 404 | Dead / removed. |
-| scatter.art | Vercel security checkpoint (429) | Blocked; revisit only with permission. |
-| superful.xyz | Cloudflare 522 | Down. |
-| mintify.com | No response | Down. |
-| magiceden.io (website) | Cloudflare challenge | Use the public API instead. |
+| Source | Reason |
+|---|---|
+| CoinMarketCap upcoming | Newest of 361 entries is from March 2025 |
+| Magic Eden launchpad API | Last launch on 2026-02-20 |
+| NFTdroops, NFT Solana Calendar, Minty Score | Stale, Minty frozen since 2024-06-14 |
+| Syndic Labs | Their server fails to render the calendar |
+| kyzzen.io, nftradius.com | Nothing new since October 2026 |
+| rarity.tools | Shut down, redirects to X |
+| nftgo, DappRadar, CoinGecko | Bot checks on pages without calendar data we need |
+| raritysniper, nftdropscalendar, upcomingnft.net, drops.xyz, superful, mintify | Dead, broken TLS or 404 |
+| nftmintradar.com | Redirects to an unrelated casino site |
+| PREMINT | Mint dates need sign-in |
 
-## Not calendars, but worth discussing with the client
+## Ideas not built
 
-- **X/Twitter & Discord announcements** — where mints are actually announced first. Requires paid API / bots; out of MVP scope unless the client wants it.
-- **On-chain detection** (new ERC-721/1155 contracts with a public mint function, e.g. via an RPC/Alchemy webhook) — catches mints at deploy time, not "upcoming"; a possible phase 2.
+- **X and Discord announcements.** Mints are often announced there first, but reading them needs paid API access or a bot in each server
+- **On-chain detection.** New ERC-721/1155 contracts with a public mint function, via an RPC webhook. Catches a mint when the contract deploys, which is usually too late to count as upcoming
